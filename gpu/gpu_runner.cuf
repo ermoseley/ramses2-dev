@@ -10,6 +10,7 @@ module gpu_runner
   use hydro_parameters, only: nvar, nener
   use oct_commons, only: oct
   use gpu_utils
+  use hydro_device, only: afield_lev_d, turb_mask_d, d_skip
   use cudafor
   use curand_device
   implicit none
@@ -31,7 +32,6 @@ module gpu_runner
   integer(kind=8), device, allocatable, dimension(:) :: key_off
   integer(kind=4), device, allocatable, dimension(:,:) :: box_ckey_min, box_ckey_max
   integer(kind=4), device, allocatable, dimension(:,:,:) :: bound_ckey_min, bound_ckey_max
-  real(kind=8), device, allocatable, dimension(:)::d_skip ! Coordinates of lower left corner of the box
 
   !> Arrays to hold the grid on the device
   type(oct), device, allocatable, dimension(:) :: grid
@@ -127,10 +127,6 @@ module gpu_runner
   real(kind=8), device, allocatable, dimension(:,:,:,:) :: afield_now_d
   complex(kind=8), device, allocatable, dimension(:,:,:,:,:) :: turb_spec_d
   complex(kind=8), device, allocatable, dimension(:,:,:,:) :: turb_fft_d
-  !> Forcing table of each level at its last drive, and the drive's density filter
-  !> (turb_filter_kernel): the force is interpolated where it is used
-  real(kind=8), device, allocatable, dimension(:,:,:,:,:) :: afield_lev_d
-  integer(kind=1), device, allocatable, dimension(:,:) :: turb_mask_d
   integer :: iturb_last = 1
   integer :: turb_fft_plan
 
@@ -801,6 +797,9 @@ contains
     integer :: threadsX_per_block, threadsY_per_block, num_blocks
     real(kind=dp) :: smallr, smallc, dx, boxlen
 
+#ifdef TURB
+    if (godunov_isothermal) return
+#endif
     smallr = sim%r%smallr
     smallc = sim%r%smallc
     dx = sim%r%boxlen/2**ilevel
@@ -938,6 +937,9 @@ contains
   subroutine gpu_godunov(sim, ilevel)
     use nvtx
     use mdl_module, only: mdl_abort
+#ifdef TURB
+    use hydro_device, only: iso_drive_dt_d
+#endif
 #ifdef PAPER
     use hydro_device, only: hydro_integrator_paper_kernel
 #else
@@ -1000,6 +1002,9 @@ contains
 
     if(sim%r%verbose.and.sim%g%myid==1)write(*,'("   Entering gpu_godunov for level ",I2)')ilevel
 
+#ifdef TURB
+    if (godunov_isothermal .and. sim%r%turb) iso_drive_dt_d = sim%g%dtnew(ilevel)
+#endif
     dt = sim%g%dtnew(ilevel)
     dx = sim%r%boxlen/2**ilevel
     smax_cap = sim%r%courant_factor*(sim%r%boxlen/2**ilevel)/sim%g%dtnew(ilevel)
@@ -1297,12 +1302,15 @@ contains
   end subroutine gpu_godunov
 
   ! On a uniform gas-only mesh the EOS reset can be applied as Godunov writes unew.
-  ! A subsequent turbulent kick preserves internal energy up to roundoff.
+  ! The fused path applies the turbulent kick before resetting the energy.
   subroutine gpu_init_isothermal(sim)
     use ramses_commons, only: ramses_t
     use hydro_device, only: iso_reset_d, iso_eth_d, iso_smallr_d
+#ifdef TURB
+    use hydro_device, only: iso_drive_dt_d, iso_boxlen_d
+#endif
     type(ramses_t), intent(in) :: sim
-    real(kind=8) :: scale_l, scale_t, scale_d, scale_v, scale_nH, scale_T2, eth_iso
+    real(kind=8) :: scale_l, scale_t, scale_d, scale_v, scale_nH, scale_T2
 
 #if NDIM==3 && NVAR==5 && !defined(MHD) && !defined(PAPER)
     associate(r => sim%r)
@@ -1311,15 +1319,18 @@ contains
            & .not. (r%static_gas .or. r%cosmo .or. r%poisson .or. r%rt .or. r%cr .or. &
            & r%cooling .or. r%cooling_ism .or. r%neq_chem .or. r%entropy .or. r%sgs_turb .or. &
            & r%star .or. r%sink .or. r%core .or. r%debug)
+#ifdef TURB
+      iso_drive_dt_d = 0d0
+      iso_boxlen_d = real(r%boxlen,dp)
+#else
+      godunov_isothermal = godunov_isothermal .and. .not. r%turb
+#endif
+      iso_reset_d = godunov_isothermal
       if (godunov_isothermal) then
          call units(r,sim%g,scale_l,scale_t,scale_d,scale_v,scale_nH,scale_T2)
-         eth_iso = r%eos_T2 / scale_T2 / (real(r%gamma,dp) - 1d0)
-         ! The separate kick floors thermal energy at rho*smallc**2.
-         if (r%turb .and. eth_iso < real(r%smallc,dp)**2) godunov_isothermal = .false.
-         iso_eth_d = eth_iso
+         iso_eth_d = r%eos_T2 / scale_T2 / (real(r%gamma,dp) - 1d0)
          iso_smallr_d = real(r%smallr,dp)
       endif
-      iso_reset_d = godunov_isothermal
     end associate
 #endif
   end subroutine gpu_init_isothermal
