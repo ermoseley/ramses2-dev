@@ -308,6 +308,15 @@ module hydro_device
      type(subgrid_2x2x3cell_primitive)  :: left_interfaces_z, right_interfaces_z
   end type hydro_smem_t
 #endif
+  !> Forcing table of each level at its last drive, and the drive's density filter
+  !> (turb_filter_kernel): the force is interpolated where it is used
+  real(kind=8), device, allocatable, dimension(:,:,:,:,:) :: afield_lev_d
+  integer(kind=1), device, allocatable, dimension(:,:) :: turb_mask_d
+  real(kind=8), device, allocatable, dimension(:)::d_skip ! Coordinates of lower left corner of the box
+#ifdef TURB
+  real(kind=8), constant :: iso_drive_dt_d
+  real(kind=dp), constant :: iso_boxlen_d
+#endif
   logical, constant :: iso_reset_d
   real(kind=8), constant :: iso_eth_d
   real(kind=dp), constant :: iso_smallr_d
@@ -3827,6 +3836,9 @@ contains
        & emfx, emfy, emfz, &
 #else
        & grid, has_finer_level, &
+#ifdef TURB
+       & dx, &
+#endif
 #endif
        & thread_idx, dtdx)
     real(kind=dp), device :: unew(1:twotondim,1:nvar,*)
@@ -3843,6 +3855,11 @@ contains
 #ifndef MHD
     type(oct), device :: grid(*)
     logical, value :: has_finer_level
+#endif
+#if defined(TURB) && !defined(MHD)
+    real(kind=dp), value :: dx
+    real(kind=dp) :: fcell(3)
+    integer :: idim
 #endif
     integer, value :: thread_idx
     real(kind=dp), value :: dtdx
@@ -3929,6 +3946,19 @@ contains
        if (reset_leaf) then
           ! Use the updated momenta and the same double-precision kinetic energy as cooling_kernel.
           rho = max(unew(cell_idx, 1, oct_idx), iso_smallr_d)
+#ifdef TURB
+          ! The density mask and forcing table are from the start of this step.
+          if (iso_drive_dt_d /= 0d0) then
+             if (turb_mask_d(cell_idx, oct_idx) == 0) then
+                call turb_force_cell(grid, afield_lev_d(1,0,0,0,grid(oct_idx)%lev), d_skip, &
+                     & oct_idx, cell_idx, dx, iso_boxlen_d, fcell)
+                do idim = 1, 3
+                   unew(cell_idx, idim+1, oct_idx) = unew(cell_idx, idim+1, oct_idx) + &
+                        & real(rho,dp)*fcell(idim)*iso_drive_dt_d
+                enddo
+             endif
+          endif
+#endif
           inv_density = 1.0d0 / rho
           vx = unew(cell_idx, 2, oct_idx) * inv_density
           vy = unew(cell_idx, 3, oct_idx) * inv_density
@@ -8983,6 +9013,9 @@ contains
          & emfx, emfy, emfz, &
 #else
          & grid, ilevel < levelmax, &
+#ifdef TURB
+         & dx, &
+#endif
 #endif
          & thread_idx, dtdx)
 
