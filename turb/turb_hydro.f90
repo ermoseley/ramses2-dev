@@ -4,24 +4,28 @@ contains
 !################################################################
 !################################################################
 !################################################################
-subroutine m_turb_hydro(pst,ilevel,dteff)
+subroutine m_turb_hydro(pst,ilevel,dteff,reset_isothermal)
   use amr_parameters, only: ndim,twotondim
   use ramses_commons, only: pst_t
   implicit none
   type(pst_t)::pst
   integer::ilevel
   real(kind=8)::dteff
+  logical, optional :: reset_isothermal
   !--------------------------------------------------------------
   ! Add gravity source terms to uold with time step dteff.
   !--------------------------------------------------------------
-  integer,dimension(1:3)::input_array,dummy
+  integer,dimension(1:4)::input_array
+  integer,dimension(1:3)::dummy
 
   if(pst%s%m%noct_tot(ilevel)==0)return
   if(pst%s%r%verbose)write(*,'("   Entering turb_hydro for level",i2," and time step dt=",1PE12.5)')ilevel,dteff
 
   input_array(1)=ilevel
   input_array(2:3)=transfer(dteff,input_array)
-  call r_turb_hydro(pst,input_array,3,dummy,0)
+  input_array(4)=0
+  if(present(reset_isothermal)) input_array(4)=merge(1,0,reset_isothermal)
+  call r_turb_hydro(pst,input_array,4,dummy,0)
 
 end subroutine m_turb_hydro
 !################################################################
@@ -54,7 +58,7 @@ recursive subroutine r_turb_hydro(pst,input_array,input_size,output_array,output
      ilevel=input_array(1)
      dteff=transfer(input_array(2:3),dteff)
 #ifdef _CUDA
-     call gpu_turb_hydro(pst%s,ilevel,dteff)
+     call gpu_turb_hydro(pst%s,ilevel,dteff,input_array(4)/=0)
 #else
      call turb_hydro(pst%s%r,pst%s%m,ilevel,dteff)
 #endif

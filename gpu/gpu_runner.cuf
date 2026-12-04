@@ -787,13 +787,15 @@ contains
   !> @param[in] ilevel : The refinement level to update
   !> @param[in] dteff : The effective time step
   !>
-  subroutine gpu_turb_hydro(sim, ilevel, dteff)
+  subroutine gpu_turb_hydro(sim, ilevel, dteff, reset_isothermal)
     use nvtx
     use hydro_device, only: turb_hydro_kernel
     use ramses_commons, only: ramses_t
     type(ramses_t), intent(inout)::sim
     integer, intent(in)::ilevel
     real(kind=8)::dteff
+    logical, intent(in) :: reset_isothermal
+    real(kind=8) :: eth_iso, scale_l, scale_t, scale_d, scale_v, scale_nH, scale_T2
 
     integer(kind=4) :: head_idx, num_octs
     integer :: threadsX_per_block, threadsY_per_block, num_blocks
@@ -811,11 +813,18 @@ contains
     threadsY_per_block = 16
     num_blocks = (num_octs + threadsY_per_block - 1)/threadsY_per_block
 
+    eth_iso = 0d0
+    if (reset_isothermal) then
+       call units(sim%r,sim%g,scale_l,scale_t,scale_d,scale_v,scale_nH,scale_T2)
+       eth_iso = sim%r%eos_T2/scale_T2/(real(sim%r%gamma,dp)-1d0)
+    endif
     call nvtxStartRange("GPU turb_hydro", color=0)!green
     call turb_hydro_kernel<<<num_blocks, dim3(threadsX_per_block,threadsY_per_block,1)>>>(grid, uold, &
-         & turb_mask_d, afield_lev_d(1,0,0,0,ilevel), d_skip, head_idx, num_octs, dx, boxlen, smallr, smallc, dteff)
+         & turb_mask_d, afield_lev_d(1,0,0,0,ilevel), d_skip, head_idx, num_octs, dx, boxlen, smallr, smallc, dteff, &
+         & reset_isothermal, eth_iso)
     call GPU_Error_Check(__FILE__, __LINE__)
     call nvtxEndRange()
+    if (reset_isothermal) call gpu_check_nan(sim, ilevel, 'cooling')
 
   end subroutine gpu_turb_hydro
 

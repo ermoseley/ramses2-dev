@@ -58,7 +58,7 @@ recursive subroutine m_amr_step(pst,ilevel,icount,done)
   type(pst_t) :: pst
   integer :: ilevel,icount
   integer :: ilev
-  logical :: done,ok_fbk
+  logical :: done,ok_fbk,combine_turb_iso
   !-------------------------------------------------------------------!
   ! This routine is the adaptive-mesh/adaptive-time-step main driver. !
   ! Each routine is called using a specific order, don't change it,   !
@@ -420,6 +420,13 @@ recursive subroutine m_amr_step(pst,ilevel,icount,done)
   !-----------
   ! Hydro step
   !-----------
+  combine_turb_iso = .false.
+#if defined(_CUDA) && defined(TURB) && NDIM==3 && NENER==0 && !defined(MHD)
+  ! On a uniform gas mesh without RT the kick and strict EOS are consecutive cell updates.
+  combine_turb_iso = r%hydro .and. r%turb .and. r%isothermal .and. r%eos_type == 1 .and. &
+       & r%levelmin == r%nlevelmax .and. .not. (r%rt .or. r%cooling .or. r%cooling_ism .or. r%neq_chem &
+       & .or. r%nimhd_composite)
+#endif
   if(r%hydro)then
 
      !if(.not.r%static_gas)then
@@ -473,7 +480,7 @@ recursive subroutine m_amr_step(pst,ilevel,icount,done)
         endif
 
         ! Add turbulent driving source terms to uold with full time step
-        if(r%turb)then
+        if(r%turb.and..not.combine_turb_iso)then
            call m_timer('hydro - turbulence','start')
            call m_turb_hydro(pst,ilevel,dble(g%dtnew(ilevel)))
         endif
@@ -511,8 +518,13 @@ recursive subroutine m_amr_step(pst,ilevel,icount,done)
   ! Compute cooling/heating
   !------------------------
   if(r%hydro .and. (.not.r%rt) .and. (r%cooling.or.r%cooling_ism.or.r%isothermal.or.r%neq_chem))then
-     call m_timer('cooling','start')
-     call r_cooling_fine(pst,ilevel,1)
+     if(combine_turb_iso)then
+        call m_timer('hydro - turbulence','start')
+        call m_turb_hydro(pst,ilevel,dble(g%dtnew(ilevel)),reset_isothermal=.true.)
+     else
+        call m_timer('cooling','start')
+        call r_cooling_fine(pst,ilevel,1)
+     endif
   endif
   call m_core_step(pst,core_state,CORE_PHASE_ACC_FINALIZE,ilevel=ilevel)
 
