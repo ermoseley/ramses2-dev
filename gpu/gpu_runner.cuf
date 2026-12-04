@@ -16,6 +16,8 @@ module gpu_runner
 #include "gpu_launch.h"
   integer, dimension(1:3), parameter::n_nbor = (/1,2,2/)
 
+  logical :: godunov_isothermal = .false.
+
   !> Various parameters on the device
   logical, device, dimension(1:3) :: periodic
   real(kind=8), device, dimension(1:3) :: box_size
@@ -1293,6 +1295,34 @@ contains
 #endif
 
   end subroutine gpu_godunov
+
+  ! Fine-level flux corrections reach unew before Godunov updates the coarse leaves.
+  ! A subsequent turbulent kick preserves internal energy up to roundoff.
+  subroutine gpu_init_isothermal(sim)
+    use ramses_commons, only: ramses_t
+    use hydro_device, only: iso_reset_d, iso_eth_d, iso_smallr_d
+    type(ramses_t), intent(in) :: sim
+    real(kind=8) :: scale_l, scale_t, scale_d, scale_v, scale_nH, scale_T2, eth_iso
+
+#if NDIM==3 && NVAR==5 && !defined(MHD) && !defined(PAPER)
+    associate(r => sim%r)
+      godunov_isothermal = r%hydro .and. r%isothermal .and. r%eos_type == 1 .and. &
+           & .not. any(r%constant_gravity /= 0d0) .and. &
+           & .not. (r%static_gas .or. r%cosmo .or. r%poisson .or. r%rt .or. r%cr .or. &
+           & r%cooling .or. r%cooling_ism .or. r%neq_chem .or. r%entropy .or. r%sgs_turb .or. &
+           & r%star .or. r%sink .or. r%core .or. r%debug)
+      if (godunov_isothermal) then
+         call units(r,sim%g,scale_l,scale_t,scale_d,scale_v,scale_nH,scale_T2)
+         eth_iso = r%eos_T2 / scale_T2 / (real(r%gamma,dp) - 1d0)
+         ! The separate kick floors thermal energy at rho*smallc**2.
+         if (r%turb .and. eth_iso < real(r%smallc,dp)**2) godunov_isothermal = .false.
+         iso_eth_d = eth_iso
+         iso_smallr_d = real(r%smallr,dp)
+      endif
+      iso_reset_d = godunov_isothermal
+    end associate
+#endif
+  end subroutine gpu_init_isothermal
 
   !> @brief
   !> On several ranks, list the interior subgrids of a level first, then its frontier subgrids.
@@ -2688,6 +2718,8 @@ contains
     real(kind=8) :: scale_nH, scale_T2, scale_l, scale_d, scale_t, scale_v
     real(kind=8) :: dtcool, nH_eos, nCOM
     real(kind=dp) :: gamma, smallr, smallc2
+
+    if (godunov_isothermal) return
 
     gamma = sim%r%gamma
     smallr = sim%r%smallr

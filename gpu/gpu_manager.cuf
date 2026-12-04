@@ -676,6 +676,7 @@ subroutine gpu_allocate_amr(sim)
   end do
   ! Transfer debug parameter to host global
   gpu_debug = sim%r%debug
+  call gpu_init_isothermal(sim)
   ! Allocate and transfer bounding box to device
   allocate(ckey_max(1:sim%r%nlevelmax+1))
   allocate(key_off(1:sim%r%nlevelmax+1))
