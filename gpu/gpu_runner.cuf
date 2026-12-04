@@ -794,6 +794,8 @@ contains
     type(ramses_t), intent(inout)::sim
     integer, intent(in)::ilevel
     real(kind=8)::dteff
+    logical :: reset_isothermal
+    real(kind=8) :: eth_iso, scale_l, scale_t, scale_d, scale_v, scale_nH, scale_T2
 
     integer(kind=4) :: head_idx, num_octs
     integer :: threadsX_per_block, threadsY_per_block, num_blocks
@@ -811,13 +813,33 @@ contains
     threadsY_per_block = 16
     num_blocks = (num_octs + threadsY_per_block - 1)/threadsY_per_block
 
+    reset_isothermal = turb_resets_energy(sim)
+    eth_iso = 0d0
+    if (reset_isothermal) then
+       call units(sim%r,sim%g,scale_l,scale_t,scale_d,scale_v,scale_nH,scale_T2)
+       eth_iso = sim%r%eos_T2/scale_T2/(real(sim%r%gamma,dp)-1d0)
+    endif
     call nvtxStartRange("GPU turb_hydro", color=0)!green
     call turb_hydro_kernel<<<num_blocks, dim3(threadsX_per_block,threadsY_per_block,1)>>>(grid, uold, &
-         & turb_mask_d, afield_lev_d(1,0,0,0,ilevel), d_skip, head_idx, num_octs, dx, boxlen, smallr, smallc, dteff)
+         & turb_mask_d, afield_lev_d(1,0,0,0,ilevel), d_skip, head_idx, num_octs, dx, boxlen, smallr, smallc, dteff, &
+         & reset_isothermal, eth_iso)
     call GPU_Error_Check(__FILE__, __LINE__)
     call nvtxEndRange()
 
   end subroutine gpu_turb_hydro
+
+  logical function turb_resets_energy(sim)
+    use ramses_commons, only: ramses_t
+    type(ramses_t), intent(in) :: sim
+
+    turb_resets_energy = .false.
+#if defined(TURB) && NDIM==3 && NENER==0 && !defined(MHD)
+    associate (r => sim%r)
+      turb_resets_energy = r%turb .and. r%isothermal .and. r%eos_type == 1 .and. &
+           & .not. (r%cooling .or. r%cooling_ism .or. r%neq_chem .or. r%rt .or. r%nimhd_composite)
+    end associate
+#endif
+  end function turb_resets_energy
 
   !> @brief
   !> Predictor step of new hydro variables (unew) due to gravity
@@ -2691,6 +2713,8 @@ contains
     real(kind=8) :: scale_nH, scale_T2, scale_l, scale_d, scale_t, scale_v
     real(kind=8) :: dtcool, nH_eos, nCOM
     real(kind=dp) :: gamma, smallr, smallc2
+
+    if (turb_resets_energy(sim)) return
 
     gamma = sim%r%gamma
     smallr = sim%r%smallr
