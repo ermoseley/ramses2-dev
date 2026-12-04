@@ -27,6 +27,9 @@ recursive subroutine r_set_grid_device(pst)
   else
 
      ! Copy grid from host to device
+#ifdef TURB
+     cmpdt_next_step = -1
+#endif
      call nvtxStartRange("Copy entire mesh from host to device", color=5)!red
      grid = pst%s%m%grid
      ! flag1 is only allocated/used for adaptive mesh refinement
@@ -348,6 +351,9 @@ subroutine gpu_turb_init_fields(pst)
 
   if (.not. allocated(afield_d)) return
 
+#ifdef TURB
+  cmpdt_next_step = -1
+#endif
   call nvtxStartRange("Copy initial turb fields host to device", color=5)!red
   iturb_last = 1
   afield_d(:,:,:,:,1) = pst%s%turb%afield_last

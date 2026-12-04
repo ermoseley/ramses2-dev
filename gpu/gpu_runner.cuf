@@ -129,6 +129,11 @@ module gpu_runner
   !> (turb_filter_kernel): the force is interpolated where it is used
   real(kind=8), device, allocatable, dimension(:,:,:,:,:) :: afield_lev_d
   integer(kind=1), device, allocatable, dimension(:,:) :: turb_mask_d
+#ifdef TURB
+  ! Step whose final state and next forcing field were reduced by the source kernel.
+  real(kind=8), device :: cmpdt_next_d(5)
+  integer :: cmpdt_next_step = -1
+#endif
   integer :: iturb_last = 1
   integer :: turb_fft_plan
 
@@ -320,13 +325,54 @@ contains
   !> @param[in] ilevel : The refinement level to update
   !>
   subroutine gpu_cmpdt_2(sim, ilevel, mass, ekin, eint, emag, dt)
-    use, intrinsic :: iso_c_binding, only: c_f_pointer
-    use nvtx
-    use hydro_device, only: cmpdt_kernel_2, cmpdt_reduce_kernel
     use ramses_commons, only: ramses_t
     type(ramses_t), intent(inout) :: sim
     integer(kind=4), intent(in) :: ilevel
     real(kind=8), intent(inout) :: mass, ekin, eint, emag, dt
+
+    real(kind=dp) :: dx, courant_factor
+    real(kind=8), device :: d_data(5)
+    real(kind=8) :: h_data(5)
+
+    courant_factor = sim%r%courant_factor
+    dx = sim%r%boxlen/2**ilevel
+    dt = courant_factor*dx/sim%r%smallc
+    mass = 0d0; ekin = 0d0; eint = 0d0; emag = 0d0
+    if (sim%m%noct(ilevel) == 0) return
+
+#ifdef TURB
+    if (ilevel == sim%r%levelmin .and. cmpdt_next_step == sim%g%nstep) then
+       h_data(:) = cmpdt_next_d(:)
+    else
+#endif
+       call gpu_cmpdt_reduce(sim, ilevel, d_data)
+       h_data(:) = d_data(:)
+#ifdef TURB
+    end if
+    cmpdt_next_step = -1
+#endif
+
+    mass = h_data(1)
+    ekin = h_data(2)
+    eint = h_data(3)
+    emag = h_data(4)
+    dt = min(h_data(5), dt)
+    call GPU_Error_Check(__FILE__, __LINE__)
+  end subroutine gpu_cmpdt_2
+
+  ! Both producers use the same per-block layout and finish in this reduction tree.
+  subroutine gpu_cmpdt_reduce(sim, ilevel, d_data, dteff, eth_iso)
+    use, intrinsic :: iso_c_binding, only: c_f_pointer
+    use nvtx
+    use hydro_device, only: cmpdt_kernel_2, cmpdt_reduce_kernel
+#ifdef TURB
+    use hydro_device, only: turb_hydro_cmpdt_kernel
+#endif
+    use ramses_commons, only: ramses_t
+    type(ramses_t), intent(inout) :: sim
+    integer(kind=4), intent(in) :: ilevel
+    real(kind=8), device :: d_data(5)
+    real(kind=8), optional, intent(in) :: dteff, eth_iso
 
     integer(kind=4) :: head_idx, num_octs
     integer :: num_threads, num_blocks
@@ -335,10 +381,8 @@ contains
     integer(kind=8) :: bytes_per_slot
     real(kind=dp) :: gamma, smallr, smallc2, dx, courant_factor
 #ifdef TURB
-    real(kind=dp) :: boxlen, turb_min_rho
+    real(kind=dp) :: boxlen, turb_min_rho, smallc
 #endif
-    real(kind=8), device, dimension(5) :: d_data ! mass, ekin, eint, emag, dt
-    real(kind=8), dimension(5) :: h_data
 
     ! prefix_sum reinterpreted as a contiguous real(kind=dp) scratch buffer
     real(kind=dp), device, pointer :: scratch(:)
@@ -357,13 +401,8 @@ contains
     boxlen = sim%r%boxlen
     turb_min_rho = sim%r%turb_min_rho
 #endif
-    dt = courant_factor*dx/sim%r%smallc
-    mass = 0d0; ekin = 0d0; eint = 0d0; emag = 0d0
-
     head_idx = sim%m%head(ilevel)
     num_octs = sim%m%noct(ilevel)
-
-    if (num_octs == 0) return
 
     num_threads = 256
     num_blocks = (num_octs + num_threads / twotondim - 1 ) / (num_threads / twotondim)
@@ -415,17 +454,29 @@ contains
     C_emag => scratch(base_C + 3_8*g1 + 1_8 : base_C + 4_8*g1)
     C_dt   => scratch(base_C + 4_8*g1 + 1_8 : base_C + 5_8*g1)
 
-    call nvtxStartRange("GPU cmpdt_2", color=0)!green
-
     ! Step 1: per-cell work + fused block reduce; write A
-    call cmpdt_kernel_2<<<num_blocks, num_threads>>>(grid, uold, bold, f, &
-        & constant_gravity, head_idx, num_octs, &
-        & A_mass, A_ekin, A_eint, A_emag, A_dt, &
-        & dx, gamma, gamma_rad, smallr, smallc2, courant_factor, sim%r%induction &
 #ifdef TURB
-        & , afield_lev_d(1,0,0,0,ilevel), d_skip, boxlen, turb_min_rho &
+    if (present(dteff)) then
+       call nvtxStartRange("GPU turb_hydro + cmpdt", color=0)!green
+       smallc = sim%r%smallc
+       call turb_hydro_cmpdt_kernel<<<num_blocks, num_threads>>>(grid, uold, bold, f, constant_gravity, &
+            & turb_mask_d, afield_lev_d(1,0,0,0,ilevel), afield_now_d, d_skip, head_idx, num_octs, &
+            & A_mass, A_ekin, A_eint, A_emag, A_dt, dx, boxlen, smallr, smallc, dteff, eth_iso, &
+            & gamma, gamma_rad, smallc2, courant_factor, turb_min_rho, sim%r%induction)
+    else
 #endif
-        & )
+       call nvtxStartRange("GPU cmpdt_2", color=0)!green
+       call cmpdt_kernel_2<<<num_blocks, num_threads>>>(grid, uold, bold, f, &
+           & constant_gravity, head_idx, num_octs, &
+           & A_mass, A_ekin, A_eint, A_emag, A_dt, &
+           & dx, gamma, gamma_rad, smallr, smallc2, courant_factor, sim%r%induction &
+#ifdef TURB
+           & , afield_lev_d(1,0,0,0,ilevel), d_skip, boxlen, turb_min_rho &
+#endif
+           & )
+#ifdef TURB
+    end if
+#endif
     call GPU_Error_Check(__FILE__, __LINE__)
 
     ! Step 2: hierarchical reduce, up to three passes (mirrors gpu_scan)
@@ -465,18 +516,7 @@ contains
     end if
     call nvtxEndRange()
 
-    ! Move results to host  (implicit sync)
-    h_data(:) = d_data(:)
-
-    mass = h_data(1)
-    ekin = h_data(2)
-    eint = h_data(3)
-    emag = h_data(4)
-    dt = min(h_data(5), dt)
-
-    call GPU_Error_Check(__FILE__, __LINE__)
-
-  end subroutine gpu_cmpdt_2
+  end subroutine gpu_cmpdt_reduce
 
   !> @brief
   !> Set uold equal to unew on a GPU
@@ -636,6 +676,9 @@ contains
     num_threads = 256
     num_blocks = (ntot + num_threads - 1)/num_threads
 
+#ifdef TURB
+    cmpdt_next_step = -1
+#endif
     call nvtxStartRange("GPU turb_interp", color=0)!green
     ! Pass element references so the flattened (assumed-size) kernel dummies bind to the
     ! contiguous base address of each field.
@@ -818,6 +861,21 @@ contains
        call units(sim%r,sim%g,scale_l,scale_t,scale_d,scale_v,scale_nH,scale_T2)
        eth_iso = sim%r%eos_T2/scale_T2/(real(sim%r%gamma,dp)-1d0)
     endif
+#if defined(TURB) && defined(HYDRO) && NDIM==3 && NVAR==5 && !defined(MHD) && !defined(GRAV) && !defined(DO_RT) && !defined(DO_CR)
+    ! Only cache when the source is the last writer before the next drive/cmpdt.
+    associate(r => sim%r)
+       if (reset_isothermal .and. ilevel == r%levelmin .and. ilevel == r%nlevelmax &
+            & .and. all(r%periodic) .and. r%nbound == 0 .and. all(r%constant_gravity == 0d0) &
+            & .and. .not. (r%pic .or. r%poisson .or. r%star .or. r%sink .or. r%core .or. r%tree &
+            & .or. r%clump_finder .or. r%rt .or. r%cr .or. r%cosmo)) then
+          call gpu_cmpdt_reduce(sim, ilevel, cmpdt_next_d, dteff, eth_iso)
+          cmpdt_next_step = sim%g%nstep
+          call gpu_check_nan(sim, ilevel, 'cooling')
+          return
+       end if
+    end associate
+#endif
+
     call nvtxStartRange("GPU turb_hydro", color=0)!green
     call turb_hydro_kernel<<<num_blocks, dim3(threadsX_per_block,threadsY_per_block,1)>>>(grid, uold, &
          & turb_mask_d, afield_lev_d(1,0,0,0,ilevel), d_skip, head_idx, num_octs, dx, boxlen, smallr, smallc, dteff, &
