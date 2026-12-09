@@ -21,6 +21,12 @@
 #define GPU_LAUNCH_TARGET 0
 #endif
 
+#if defined(PAPER) && defined(MHD) && defined(GPU_SM) && GPU_SM == 100 && NPRE == 4 \
+    && defined(GPU_FASTMATH) && (NSUBGRID == 4 || NSUBGRID == 8)
+! B200 single-precision PAPER MHD sweeps a full plane at NSUBGRID=4 and 8.
+#define PAPER_MHD_FULL_TILE
+#endif
+
 ! Pure hydro without non-thermal energies or passive scalars traces pairs of cells at slope_type=3 in
 ! its own kernel, where it is faster: NSUBGRID=4, and NSUBGRID=2 in single precision.
 #if !defined(MHD) && !(NVAR>5) && defined(NSUBGRID) && (NSUBGRID == 4 || (NSUBGRID == 2 && defined(NPRE) && NPRE == 4))

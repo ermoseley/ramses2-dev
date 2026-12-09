@@ -97,12 +97,12 @@
     endif
   end function paper_mhd_edge
 
-  attributes(device) subroutine paper_mhd_trace_plane(smem, k, gamma, dtdx, slope, slope_mag, induction)
+  attributes(device) subroutine paper_mhd_trace_plane(smem, k, gamma, dtdx, slope, slope_mag, induction, corners)
     type(paper_mhd_storage_t), intent(inout) :: smem
     integer, value :: k, slope, slope_mag
     real(dp), value :: gamma, dtdx
-    logical, value :: induction
-    integer :: lane, i, j
+    logical, value :: induction, corners
+    integer :: lane, i, j, slot, iv, axis
     type(paper_mhd_state_t) :: s
 
     lane = threadIdx%x-1
@@ -111,15 +111,35 @@
     i = i+1
     j = j+1
     call paper_mhd_predict(smem%input, i, j, mod(k-1,3), mod(k,3), mod(k+1,3), &
-         & gamma, dtdx, slope, slope_mag, induction, s)
-    smem%state(i,j,mod(k,2)) = s
+         & gamma, dtdx, slope, slope_mag, induction, corners, s)
+    slot = mod(k,2)
+    if (corners) then
+       smem%state(i,j,slot) = s
+    else
+       ! Only the corner reconstruction uses db.
+       do iv = 1, 5
+          smem%state(i,j,slot)%q(iv) = s%q(iv)
+       enddo
+       smem%state(i,j,slot)%q0(1) = s%q0(1)
+       smem%state(i,j,slot)%q0(2) = s%q0(2)
+       do axis = 1, 3
+          smem%state(i,j,slot)%b(1,axis) = s%b(1,axis)
+          smem%state(i,j,slot)%b(2,axis) = s%b(2,axis)
+          do iv = 1, 5
+             smem%state(i,j,slot)%dq(iv,axis) = s%dq(iv,axis)
+          enddo
+          do iv = 1, 3
+             smem%state(i,j,slot)%dqmag(iv,axis) = s%dqmag(iv,axis)
+          enddo
+       enddo
+    endif
   end subroutine paper_mhd_trace_plane
 
-  attributes(device) subroutine paper_mhd_predict(input, i, j, km, k, kp, gamma, dtdx, slope, slope_mag, induction, s)
+  attributes(device) subroutine paper_mhd_predict(input, i, j, km, k, kp, gamma, dtdx, slope, slope_mag, induction, corners, s)
     real(dp), intent(in) :: input(0:paper_mhd_pitch-1,0:paper_mhd_pitch-1,8,0:2)
     integer, value :: i, j, km, k, kp, slope, slope_mag
     real(dp), value :: gamma, dtdx
-    logical, value :: induction
+    logical, value :: induction, corners
     type(paper_mhd_state_t), intent(out) :: s
     integer :: axis, iv, lo, hi
     real(dp) :: qm(5,3), qp(5,3), bm(2,3,3), bp(2,3,3), bcc(3), src(5), curl(2,3)
@@ -165,10 +185,12 @@
             & bcc(axis), 0.5_dp*(bp(1,axis,lo)+bp(2,axis,lo)), slope)
        s%dqmag(axis,hi) = 0.5_dp*slope_moncen(0.5_dp*(bm(1,axis,hi)+bm(2,axis,hi)), &
             & bcc(axis), 0.5_dp*(bp(1,axis,hi)+bp(2,axis,hi)), slope)
-       do iv = 1, 2
-          s%db(iv,1,axis) = 0.5_dp*face_b_tvd_slope(bm(iv,axis,lo), s%b(iv,axis), bp(iv,axis,lo), slope_mag)
-          s%db(iv,2,axis) = 0.5_dp*face_b_tvd_slope(bm(iv,axis,hi), s%b(iv,axis), bp(iv,axis,hi), slope_mag)
-       end do
+       if (corners) then
+          do iv = 1, 2
+             s%db(iv,1,axis) = 0.5_dp*face_b_tvd_slope(bm(iv,axis,lo), s%b(iv,axis), bp(iv,axis,lo), slope_mag)
+             s%db(iv,2,axis) = 0.5_dp*face_b_tvd_slope(bm(iv,axis,hi), s%b(iv,axis), bp(iv,axis,hi), slope_mag)
+          end do
+       endif
     end do
 
     ex(1,1) = paper_mhd_edge(input,i,j  ,k, km,1); ex(1,2) = paper_mhd_edge(input,i,j  ,kp,k,1)
@@ -372,7 +394,11 @@
     real(dp), value :: gamma, smallr, smallc2, dt, dx, smax_cap, switch_llf_dmin, switch_llf_pmin, etamag
     logical, value :: listed, induction
     integer, parameter :: m = paper_mhd_m, t = paper_mhd_tile, nt = m/t
+#ifdef PAPER_MHD_FULL_TILE
+    type(paper_mhd_storage_t), shared :: work(*)
+#else
     type(paper_mhd_storage_t), shared :: smem
+#endif
     integer, shared :: snbor(subgridsize)
     logical(kind=1), shared :: refined(1:t+2,1:t+2,0:1)
     real(dp), shared :: flux_x(5,2:t+2,2:t+1), flux_y(5,2:t+1,2:t+2)
@@ -404,6 +430,9 @@
     correct_coarse = ilevel > levelmin
     call syncthreads()
 
+#ifdef PAPER_MHD_FULL_TILE
+    associate(smem => work(1))
+#endif
     call paper_mhd_load_plane(uold,bold,f,constant_gravity,snbor,smem,xoff,yoff,0,gamma,smallr,smallc2,dt)
     call paper_mhd_load_plane(uold,bold,f,constant_gravity,snbor,smem,xoff,yoff,1,gamma,smallr,smallc2,dt)
     do k = 1, m+2
@@ -420,7 +449,7 @@
           endif
        endif
        call syncthreads()
-       call paper_mhd_trace_plane(smem,k,gamma,dtdx,slope,slope_mag,induction)
+       call paper_mhd_trace_plane(smem,k,gamma,dtdx,slope,slope_mag,induction,.true.)
        call syncthreads()
 
        if (k == 1) cycle
@@ -537,4 +566,7 @@
        endif
        call syncthreads()
     end do
+#ifdef PAPER_MHD_FULL_TILE
+    end associate
+#endif
   end subroutine hydro_integrator_paper_mhd_kernel

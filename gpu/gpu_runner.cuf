@@ -1014,6 +1014,9 @@ contains
 #ifdef MHD
 #ifdef PAPER
     type(paper_mhd_storage_t) :: uct_smem_probe
+#ifdef PAPER_MHD_FULL_TILE
+    integer, parameter :: paper_mhd_bytes = storage_size(uct_smem_probe)/8
+#endif
     integer, parameter :: uct_face_tiles = paper_mhd_tiles
     integer, parameter :: uct_face_threads = paper_mhd_threads, uct_ghost_face_threads = paper_mhd_threads
 #else
@@ -1066,7 +1069,13 @@ contains
 #endif
 #ifdef PAPER
 #ifdef MHD
+#ifdef PAPER_MHD_FULL_TILE
+    istat = cudaFuncSetAttribute(hydro_integrator_paper_mhd_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, paper_mhd_bytes)
+    call check_smem(istat, paper_mhd_bytes)
+    call hydro_integrator_paper_mhd_kernel<<<dim3(num_blocks,paper_mhd_tiles,1),paper_mhd_threads,paper_mhd_bytes>>>( &
+#else
     call hydro_integrator_paper_mhd_kernel<<<dim3(num_blocks,paper_mhd_tiles,1),paper_mhd_threads>>>( &
+#endif
          & grid, uold, unew, bold, bnew, f, father, nbor, &
          & head_idx, num_subgrids, no_list, .false., sim%m%ngridmax, ilevel, sim%r%levelmin, sim%r%nlevelmax, &
          & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, slope_mag, riemann, riemann2d, &

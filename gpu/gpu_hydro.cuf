@@ -25,7 +25,11 @@ module hydro_device
   integer, parameter :: hydro_threads = HYDRO_THREADS, hydro_minb = HYDRO_MINB
 #endif
 #if defined(PAPER) && defined(MHD)
+#ifdef PAPER_MHD_FULL_TILE
+  integer, parameter :: paper_mhd_m = 2*nsubgrid, paper_mhd_tile = paper_mhd_m
+#else
   integer, parameter :: paper_mhd_m = 2*nsubgrid, paper_mhd_tile = min(4,paper_mhd_m)
+#endif
   integer, parameter :: paper_mhd_pitch = paper_mhd_tile+4
   integer, parameter :: paper_mhd_tiles = (paper_mhd_m/paper_mhd_tile)**2
   integer, parameter :: paper_mhd_threads = 32*((paper_mhd_pitch**2+31)/32)
@@ -9242,7 +9246,7 @@ contains
     do k = 1, kmax
        call paper_mhd_load_plane(uold, bold, f, constant_gravity, snbor, smem, xoff, yoff, k+1, gamma, smallr, smallc2, dt)
        call syncthreads()
-       call paper_mhd_trace_plane(smem, k, gamma, dtdx, slope, slope_mag, induction)
+       call paper_mhd_trace_plane(smem, k, gamma, dtdx, slope, slope_mag, induction, .false.)
        call syncthreads()
        plane = mod(k,2)
        do w = threadIdx%x-1, 3*plane_cells-1, blockDim%x
