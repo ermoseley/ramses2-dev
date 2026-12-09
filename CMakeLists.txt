@@ -46,7 +46,7 @@ endif()
 set(NDIM     3    CACHE STRING "Number of dimensions (1, 2, or 3)")
 set(NVECTOR  32   CACHE STRING "SIMD vector length")
 set(NHILBERT 1    CACHE STRING "Hilbert key length exponent")
-set(NSUBGRID 1    CACHE STRING "Block size in octs per dimension (CPU: 1; CUDA hydro: 1, 2, 4; PAPER also 8, 16; MHD: 1, 2)")
+set(NSUBGRID 1    CACHE STRING "Block size in octs per dimension (CPU: 1; CUDA hydro: 1, 2, 4, PAPER also 8, 16; CUDA MHD: 1, 2, PAPER also 4, 8)")
 set(NPRE     8    CACHE STRING "Floating-point precision in bytes")
 if(COMPILER STREQUAL "METAL")
     # Apple GPU has no float64; force single precision regardless of user setting.
@@ -92,7 +92,7 @@ option(HDF5         "Enable HDF5 output"                           OFF)
 option(POSIXIO      "Write bulk output data with POSIX pwrite"     ON)
 option(CUDA_PROFILE "Enable NVTX profiling instrumentation"        OFF)
 option(FASTMATH     "Use fast math on the GPU (NVHPC only)"        OFF)
-option(PAPER        "Use the plane-sweep hydro kernel (NVHPC only)"     OFF)
+option(PAPER        "Use plane-sweep hydrodynamics or ideal MHD (NVHPC only)" OFF)
 option(CUB_SORT_PART   "Use CUB radix sort for particles (NVHPC)"  ON)
 option(CUB_SORT_REFINE "Use CUB radix sort for refine (NVHPC)"     ON)
 option(CUB_SCAN_REFINE "Use CUB inclusive scan for refine (NVHPC)" ON)
@@ -816,6 +816,7 @@ if(CMAKE_Fortran_COMPILER_ID STREQUAL "NVHPC")
     set_source_files_properties(gpu/gpu_hydro.cuf gpu/gpu_cooling.cuf gpu/gpu_star.cuf gpu/gpu_feedback.cuf gpu/gpu_rho.cuf
                                 gpu/gpu_mg.cuf gpu/gpu_mpi.cuf gpu/gpu_refine.cuf
         PROPERTIES OBJECT_DEPENDS "${_gpu_obj_dir}/gpu_utils.cuf.o")
+    set_property(SOURCE gpu/gpu_hydro.cuf APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/gpu/gpu_paper_mhd.cuf")
 
     set_source_files_properties(gpu/gpu_flag.cuf
         PROPERTIES OBJECT_DEPENDS "${_gpu_obj_dir}/gpu_utils.cuf.o;${_gpu_obj_dir}/gpu_feedback.cuf.o")

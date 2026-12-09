@@ -10,12 +10,12 @@
 ! blocks cover 3D builds without passive scalars, the H200 and A100 blocks cover MHD. Measured on
 ! Orszag-Tang at 512^3 (A100: 256^3) for MHD and on Sedov at 512^3 for hydro. To tune another GPU,
 ! add a target here and a copy of the generic blocks for it.
-#if defined(GPU_SM) && GPU_SM == 100 && NDIM == 3 && NVAR == 5 && !defined(PAPER) \
-    && (NSUBGRID <= 2 || (!defined(MHD) && NSUBGRID == 4))
+#if defined(GPU_SM) && GPU_SM == 100 && NDIM == 3 && NVAR == 5 \
+    && (defined(MHD) || !defined(PAPER)) && (NSUBGRID <= 2 || (!defined(MHD) && NSUBGRID == 4))
 #define GPU_LAUNCH_TARGET 100
-#elif defined(GPU_SM) && GPU_SM == 90 && defined(MHD)
+#elif defined(GPU_SM) && GPU_SM == 90 && defined(MHD) && NSUBGRID <= 2
 #define GPU_LAUNCH_TARGET 90
-#elif defined(GPU_SM) && GPU_SM == 80 && defined(MHD)
+#elif defined(GPU_SM) && GPU_SM == 80 && defined(MHD) && NSUBGRID <= 2
 #define GPU_LAUNCH_TARGET 80
 #else
 #define GPU_LAUNCH_TARGET 0
@@ -339,6 +339,21 @@
 #define NIMHD_DT_MINB 0
 #define NIMHD_STAGE_THREADS 256
 #define NIMHD_STAGE_MINB 5
+! Generic, PAPER MHD on larger subgrids
+#elif defined(PAPER) && defined(MHD) && (NSUBGRID == 4 || NSUBGRID == 8)
+#define UCT_FACE_THREADS 64
+#define UCT_FACE_MINB 0
+#define UCT_GHOST_FACE_THREADS 64
+#define UCT_GHOST_FACE_MINB 0
+#if NSUBGRID == 8
+#define UCT_UPDATE_THREADS 64
+#define UCT_UPDATE_AMR_THREADS 64
+#else
+#define UCT_UPDATE_THREADS 256
+#define UCT_UPDATE_AMR_THREADS 256
+#endif
+#define UCT_UPDATE_MINB 0
+#define UCT_UPDATE_AMR_MINB 0
 ! Generic, hydro
 #elif GPU_LAUNCH_TARGET == 0 && !defined(MHD) && NPRE == 4 && NSUBGRID <= 1
 #define HYDRO_THREADS 64
@@ -365,7 +380,7 @@
 #define HYDRO_PAIR_THREADS 640
 #define HYDRO_PAIR_MINB 1
 #elif !(defined(PAPER) && !defined(MHD) && (NSUBGRID == 8 || NSUBGRID == 16))
-#error "Unsupported CUDA NSUBGRID: use 1/2 for MHD, 1/2/4 for hydro, or 8/16 with PAPER"
+#error "Unsupported CUDA NSUBGRID: use 1/2 for MHD or 1/2/4 for hydro, with larger subgrids under PAPER"
 #endif
 
 #ifdef PAPER
@@ -418,6 +433,7 @@
 #else
 #define UCT_UPDATE_AMR_LB
 #endif
+#ifndef PAPER
 #if NIMHD_DT_MINB > 0
 #define NIMHD_DT_LB launch_bounds(NIMHD_DT_THREADS,NIMHD_DT_MINB)
 #else
@@ -425,4 +441,5 @@
 #endif
 ! The stage kernel keeps the bound of its NSUBGRID=2 launch, 256 threads, at both tiles.
 #define NIMHD_STAGE_LB launch_bounds(256,NIMHD_STAGE_MINB)
+#endif
 #endif

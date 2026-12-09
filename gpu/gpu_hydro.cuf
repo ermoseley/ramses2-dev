@@ -9,13 +9,40 @@ module hydro_device
 #include "gpu_launch.h"
   private :: mix64, fnv64, fnv32, hash_set, hash_get, get_cell_by_key, hash_update, hash_free
 
+#if defined(PAPER) && defined(MHD) && NSUBGRID == 8
+#define PAPER_UCT_TILED_UPDATE
+#define CT_NSUBGRID 2
+#define CT_NSUBGRIDTONDIM (CT_NSUBGRID**ndim)
+#else
+#define CT_NSUBGRID nsubgrid
+#define CT_NSUBGRIDTONDIM nsubgridtondim
+#endif
+
   ! Launch configuration of the tuned kernels (gpu_launch.h): threads per block, with which gpu_runner.cuf
   ! launches them, and minimum resident blocks per SM (0: no launch_bounds of their own)
   integer, parameter :: gpu_launch_target = GPU_LAUNCH_TARGET
 #ifndef PAPER
   integer, parameter :: hydro_threads = HYDRO_THREADS, hydro_minb = HYDRO_MINB
 #endif
-#ifdef PAPER
+#if defined(PAPER) && defined(MHD)
+  integer, parameter :: paper_mhd_m = 2*nsubgrid, paper_mhd_tile = min(4,paper_mhd_m)
+  integer, parameter :: paper_mhd_pitch = paper_mhd_tile+4
+  integer, parameter :: paper_mhd_tiles = (paper_mhd_m/paper_mhd_tile)**2
+  integer, parameter :: paper_mhd_threads = 32*((paper_mhd_pitch**2+31)/32)
+  integer, parameter, private :: paper_mhd_next(3) = [2,3,1], paper_mhd_prev(3) = [3,1,2]
+
+  type :: paper_mhd_state_t
+     real(dp) :: q(5), dq(5,3), q0(2)
+     real(dp) :: b(2,3), db(2,2,3), dqmag(3,3)
+  end type paper_mhd_state_t
+
+  type :: paper_mhd_storage_t
+     ! Gas primitives followed by the three continuous low-face magnetic fields.
+     real(dp) :: input(0:paper_mhd_pitch-1,0:paper_mhd_pitch-1,8,0:2)
+     type(paper_mhd_state_t) :: state(1:paper_mhd_tile+2,1:paper_mhd_tile+2,0:1)
+  end type paper_mhd_storage_t
+#endif
+#if defined(PAPER) && !defined(MHD)
   integer, parameter, private :: paper_tile = min(8,2*nsubgrid), paper_pitch = paper_tile+4
   integer, parameter, private :: paper_tiles_axis = 2*nsubgrid/paper_tile
   integer, parameter :: paper_tiles = paper_tiles_axis**2, paper_threads = 32*((paper_pitch**2+31)/32)
@@ -32,10 +59,14 @@ module hydro_device
 #ifdef MHD
   integer, parameter :: uct_face_threads = UCT_FACE_THREADS, uct_face_minb = UCT_FACE_MINB
   integer, parameter :: uct_ghost_face_threads = UCT_GHOST_FACE_THREADS, uct_ghost_face_minb = UCT_GHOST_FACE_MINB
+  ! Each update block consumes one tile of the subgrid's face products.
+  integer, parameter :: uct_update_tiles = (nsubgrid/CT_NSUBGRID)**ndim
   integer, parameter :: uct_update_threads = UCT_UPDATE_THREADS, uct_update_minb = UCT_UPDATE_MINB
   integer, parameter :: uct_update_amr_threads = UCT_UPDATE_AMR_THREADS, uct_update_amr_minb = UCT_UPDATE_AMR_MINB
+#ifndef PAPER
   integer, parameter :: nimhd_dt_threads = NIMHD_DT_THREADS, nimhd_dt_minb = NIMHD_DT_MINB
   integer, parameter :: nimhd_stage_threads = NIMHD_STAGE_THREADS, nimhd_stage_minb = NIMHD_STAGE_MINB
+#endif
 #endif
 
   !> @brief
@@ -65,57 +96,57 @@ module hydro_device
   !> magnetic field (Bx, By, Bz). The non-thermal pressures are present when NENER > 0,
   !> and passive scalars whenever the conserved state has slots beyond them.
   type, public :: subgrid_3x2x2cell_primitive
-     real(kind=dp), dimension(0:2*nsubgrid, 0:2*nsubgrid-1, 0:2*nsubgrid-1) :: density
-     real(kind=dp), dimension(0:2*nsubgrid, 0:2*nsubgrid-1, 0:2*nsubgrid-1) :: velocity_x
-     real(kind=dp), dimension(0:2*nsubgrid, 0:2*nsubgrid-1, 0:2*nsubgrid-1) :: velocity_y
-     real(kind=dp), dimension(0:2*nsubgrid, 0:2*nsubgrid-1, 0:2*nsubgrid-1) :: velocity_z
-     real(kind=dp), dimension(0:2*nsubgrid, 0:2*nsubgrid-1, 0:2*nsubgrid-1) :: pressure
+     real(kind=dp), dimension(0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1) :: density
+     real(kind=dp), dimension(0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1) :: velocity_x
+     real(kind=dp), dimension(0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1) :: velocity_y
+     real(kind=dp), dimension(0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1) :: velocity_z
+     real(kind=dp), dimension(0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1) :: pressure
 #ifdef MHD
-     real(kind=dp), dimension(0:2*nsubgrid, 0:2*nsubgrid-1, 0:2*nsubgrid-1) :: Bx
-     real(kind=dp), dimension(0:2*nsubgrid, 0:2*nsubgrid-1, 0:2*nsubgrid-1) :: By
-     real(kind=dp), dimension(0:2*nsubgrid, 0:2*nsubgrid-1, 0:2*nsubgrid-1) :: Bz
+     real(kind=dp), dimension(0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1) :: Bx
+     real(kind=dp), dimension(0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1) :: By
+     real(kind=dp), dimension(0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1) :: Bz
 #endif
 #if NENER>0
-     real(kind=dp), dimension(0:2*nsubgrid, 0:2*nsubgrid-1, 0:2*nsubgrid-1, 1:nener) :: prad
+     real(kind=dp), dimension(0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1, 1:nener) :: prad
 #endif
 #if NVAR>5+NENER
-     real(kind=dp), dimension(0:2*nsubgrid, 0:2*nsubgrid-1, 0:2*nsubgrid-1, 1:nscalar) :: scalar
+     real(kind=dp), dimension(0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1, 1:nscalar) :: scalar
 #endif
   end type subgrid_3x2x2cell_primitive
   type, public :: subgrid_2x3x2cell_primitive
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid, 0:2*nsubgrid-1) :: density
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid, 0:2*nsubgrid-1) :: velocity_x
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid, 0:2*nsubgrid-1) :: velocity_y
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid, 0:2*nsubgrid-1) :: velocity_z
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid, 0:2*nsubgrid-1) :: pressure
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1) :: density
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1) :: velocity_x
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1) :: velocity_y
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1) :: velocity_z
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1) :: pressure
 #ifdef MHD
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid, 0:2*nsubgrid-1) :: Bx
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid, 0:2*nsubgrid-1) :: By
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid, 0:2*nsubgrid-1) :: Bz
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1) :: Bx
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1) :: By
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1) :: Bz
 #endif
 #if NENER>0
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid, 0:2*nsubgrid-1, 1:nener) :: prad
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1, 1:nener) :: prad
 #endif
 #if NVAR>5+NENER
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid, 0:2*nsubgrid-1, 1:nscalar) :: scalar
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1, 1:nscalar) :: scalar
 #endif
   end type subgrid_2x3x2cell_primitive
   type, public :: subgrid_2x2x3cell_primitive
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid-1, 0:2*nsubgrid) :: density
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid-1, 0:2*nsubgrid) :: velocity_x
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid-1, 0:2*nsubgrid) :: velocity_y
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid-1, 0:2*nsubgrid) :: velocity_z
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid-1, 0:2*nsubgrid) :: pressure
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID) :: density
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID) :: velocity_x
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID) :: velocity_y
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID) :: velocity_z
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID) :: pressure
 #ifdef MHD
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid-1, 0:2*nsubgrid) :: Bx
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid-1, 0:2*nsubgrid) :: By
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid-1, 0:2*nsubgrid) :: Bz
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID) :: Bx
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID) :: By
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID) :: Bz
 #endif
 #if NENER>0
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid-1, 0:2*nsubgrid, 1:nener) :: prad
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID, 1:nener) :: prad
 #endif
 #if NVAR>5+NENER
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid-1, 0:2*nsubgrid, 1:nscalar) :: scalar
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID, 1:nscalar) :: scalar
 #endif
   end type subgrid_2x2x3cell_primitive
 
@@ -162,9 +193,9 @@ module hydro_device
 #ifdef MHD
   ! Face-centred B subgrid.
   type, public :: subgrid_face_b_t
-     real(kind=dp), dimension(1:2*nsubgrid+3, 0:2*nsubgrid+3, 0:2*nsubgrid+3) :: bx
-     real(kind=dp), dimension(0:2*nsubgrid+3, 1:2*nsubgrid+3, 0:2*nsubgrid+3) :: by
-     real(kind=dp), dimension(0:2*nsubgrid+3, 0:2*nsubgrid+3, 1:2*nsubgrid+3) :: bz
+     real(kind=dp), dimension(1:2*CT_NSUBGRID+3, 0:2*CT_NSUBGRID+3, 0:2*CT_NSUBGRID+3) :: bx
+     real(kind=dp), dimension(0:2*CT_NSUBGRID+3, 1:2*CT_NSUBGRID+3, 0:2*CT_NSUBGRID+3) :: by
+     real(kind=dp), dimension(0:2*CT_NSUBGRID+3, 0:2*CT_NSUBGRID+3, 1:2*CT_NSUBGRID+3) :: bz
   end type subgrid_face_b_t
 
   ! Edge-centred electric field subgrid.
@@ -176,13 +207,13 @@ module hydro_device
 
   ! Edge-parallel EMF subgrids.
   type, public :: subgrid_2x3x3edge_primitive   ! edges parallel to x (emfx)
-     real(kind=dp), dimension(0:2*nsubgrid-1, 0:2*nsubgrid, 0:2*nsubgrid) :: edge_e
+     real(kind=dp), dimension(0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID) :: edge_e
   end type subgrid_2x3x3edge_primitive
   type, public :: subgrid_3x2x3edge_primitive   ! edges parallel to y (emfy)
-     real(kind=dp), dimension(0:2*nsubgrid, 0:2*nsubgrid-1, 0:2*nsubgrid) :: edge_e
+     real(kind=dp), dimension(0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1, 0:2*CT_NSUBGRID) :: edge_e
   end type subgrid_3x2x3edge_primitive
   type, public :: subgrid_3x3x2edge_primitive   ! edges parallel to z (emfz)
-     real(kind=dp), dimension(0:2*nsubgrid, 0:2*nsubgrid, 0:2*nsubgrid-1) :: edge_e
+     real(kind=dp), dimension(0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID, 0:2*CT_NSUBGRID-1) :: edge_e
   end type subgrid_3x3x2edge_primitive
 
   ! Edge corner states for EMF solve.
@@ -3740,7 +3771,7 @@ contains
   ! =========================================================================
   !> Zero fluxes at refined faces (MHD: includes scalar and transverse-B slots).
   attributes(device) subroutine zero_fine_fluxes(refined, fluxes_x, fluxes_y, fluxes_z, thread_idx)
-    logical(kind=1), intent(in) :: refined(1:2*nsubgrid+2, 1:2*nsubgrid+2, 1:2*nsubgrid+2)
+    logical(kind=1), intent(in) :: refined(1:2*CT_NSUBGRID+2, 1:2*CT_NSUBGRID+2, 1:2*CT_NSUBGRID+2)
     type(subgrid_3x2x2cell_primitive), intent(inout) :: fluxes_x
     type(subgrid_2x3x2cell_primitive), intent(inout) :: fluxes_y
     type(subgrid_2x2x3cell_primitive), intent(inout) :: fluxes_z
@@ -3755,13 +3786,13 @@ contains
     integer :: n
 #endif
 
-    interface_array_size = (2*nsubgrid+1) * (2*nsubgrid)**2
+    interface_array_size = (2*CT_NSUBGRID+1) * (2*CT_NSUBGRID)**2
 
     do work_idx = thread_idx, interface_array_size * 3 - 1, blockDim%x
 
        if (work_idx < interface_array_size) then ! Zero fluxes across the x interfaces
           ! Compute the indices in the interface state arrays
-          call index_1Dto3D(work_idx, 2*nsubgrid+1, 2*nsubgrid, i, j, k)
+          call index_1Dto3D(work_idx, 2*CT_NSUBGRID+1, 2*CT_NSUBGRID, i, j, k)
 
           if (refined(i+1,j+2,k+2) .or. refined(i+2,j+2,k+2))then
              fluxes_x%density   (i, j, k) = 0_dp
@@ -3786,7 +3817,7 @@ contains
 
        else if (work_idx < 2 * interface_array_size) then ! Zero fluxes across the y interfaces
           ! Compute the indices in the interface state arrays
-          call index_1Dto3D(work_idx - interface_array_size, 2*nsubgrid, 2*nsubgrid+1, i, j, k)
+          call index_1Dto3D(work_idx - interface_array_size, 2*CT_NSUBGRID, 2*CT_NSUBGRID+1, i, j, k)
 
           if (refined(i+2,j+1,k+2) .or. refined(i+2,j+2,k+2))then
              fluxes_y%density   (i, j, k) = 0_dp
@@ -3811,7 +3842,7 @@ contains
 
        else ! Zero fluxes across the z interfaces
           ! Compute the indices in the interface state arrays
-          call index_1Dto3D(work_idx - 2 * interface_array_size, 2*nsubgrid, 2*nsubgrid, i, j, k)
+          call index_1Dto3D(work_idx - 2 * interface_array_size, 2*CT_NSUBGRID, 2*CT_NSUBGRID, i, j, k)
 
           if (refined(i+2,j+2,k+1) .or. refined(i+2,j+2,k+2))then
              fluxes_z%density   (i, j, k) = 0_dp
@@ -3878,7 +3909,7 @@ contains
 #endif
 
     ! Compute the size of the section of the subgrid to operate on
-    work_size = 2*nsubgrid
+    work_size = 2*CT_NSUBGRID
 
     ! Note that we're now excluding the ghost cells since this operation doesn't need them.
     do work_idx = thread_idx, work_size**3 - 1, blockDim%x
@@ -4011,7 +4042,7 @@ contains
     real(kind=dp) :: fs(1:nscalar)
 #endif
 
-    interface_array_size = nsubgrid**(ndim-1)
+    interface_array_size = CT_NSUBGRID**(ndim-1)
     coarse_flux_scale = dtdx * inv_twotondim
 
     !============
@@ -4022,7 +4053,7 @@ contains
 
        ! Compute the subgrid indices in the interface
        work_idx = thread_idx
-       call index_1Dto2D(work_idx, nsubgrid, j_subgrid_idx, k_subgrid_idx)
+       call index_1Dto2D(work_idx, CT_NSUBGRID, j_subgrid_idx, k_subgrid_idx)
        i_subgrid_idx = 0
        j_subgrid_idx = j_subgrid_idx + 1
        k_subgrid_idx = k_subgrid_idx + 1
@@ -4090,8 +4121,8 @@ contains
 
        ! Compute the subgrid indices in the interface
        work_idx = thread_idx - interface_array_size
-       call index_1Dto2D(work_idx, nsubgrid, j_subgrid_idx, k_subgrid_idx)
-       i_subgrid_idx = nsubgrid + 1
+       call index_1Dto2D(work_idx, CT_NSUBGRID, j_subgrid_idx, k_subgrid_idx)
+       i_subgrid_idx = CT_NSUBGRID + 1
        j_subgrid_idx = j_subgrid_idx + 1
        k_subgrid_idx = k_subgrid_idx + 1
 
@@ -4113,19 +4144,19 @@ contains
 #endif
        do j = 2*j_subgrid_idx - 2, 2*j_subgrid_idx - 1
           do k = 2*k_subgrid_idx - 2, 2*k_subgrid_idx - 1
-             flux%density    = flux%density    + fluxes_x%density   (2*nsubgrid, j, k) * coarse_flux_scale
-             flux%momentum_x = flux%momentum_x + fluxes_x%velocity_x(2*nsubgrid, j, k) * coarse_flux_scale
-             flux%momentum_y = flux%momentum_y + fluxes_x%velocity_y(2*nsubgrid, j, k) * coarse_flux_scale
-             flux%momentum_z = flux%momentum_z + fluxes_x%velocity_z(2*nsubgrid, j, k) * coarse_flux_scale
-             flux%energy     = flux%energy     + fluxes_x%pressure  (2*nsubgrid, j, k) * coarse_flux_scale
+             flux%density    = flux%density    + fluxes_x%density   (2*CT_NSUBGRID, j, k) * coarse_flux_scale
+             flux%momentum_x = flux%momentum_x + fluxes_x%velocity_x(2*CT_NSUBGRID, j, k) * coarse_flux_scale
+             flux%momentum_y = flux%momentum_y + fluxes_x%velocity_y(2*CT_NSUBGRID, j, k) * coarse_flux_scale
+             flux%momentum_z = flux%momentum_z + fluxes_x%velocity_z(2*CT_NSUBGRID, j, k) * coarse_flux_scale
+             flux%energy     = flux%energy     + fluxes_x%pressure  (2*CT_NSUBGRID, j, k) * coarse_flux_scale
 #if NENER>0
              do irad = 1, nener
-                flux%erad(irad) = flux%erad(irad) + fluxes_x%prad(2*nsubgrid,j,k,irad)*coarse_flux_scale
+                flux%erad(irad) = flux%erad(irad) + fluxes_x%prad(2*CT_NSUBGRID,j,k,irad)*coarse_flux_scale
              end do
 #endif
 #if NVAR>5+NENER
              do n = 1, nscalar
-                fs(n) = fs(n) + fluxes_x%scalar(2*nsubgrid,j,k,n)*coarse_flux_scale
+                fs(n) = fs(n) + fluxes_x%scalar(2*CT_NSUBGRID,j,k,n)*coarse_flux_scale
              end do
 #endif
           end do
@@ -4162,7 +4193,7 @@ contains
 
        ! Compute the subgrid indices in the interface
        work_idx = thread_idx - 2 * interface_array_size
-       call index_1Dto2D(work_idx, nsubgrid, i_subgrid_idx, k_subgrid_idx)
+       call index_1Dto2D(work_idx, CT_NSUBGRID, i_subgrid_idx, k_subgrid_idx)
        i_subgrid_idx = i_subgrid_idx + 1
        j_subgrid_idx = 0
        k_subgrid_idx = k_subgrid_idx + 1
@@ -4230,9 +4261,9 @@ contains
 
        ! Compute the subgrid indices in the interface
        work_idx = thread_idx - 3 * interface_array_size
-       call index_1Dto2D(work_idx, nsubgrid, i_subgrid_idx, k_subgrid_idx)
+       call index_1Dto2D(work_idx, CT_NSUBGRID, i_subgrid_idx, k_subgrid_idx)
        i_subgrid_idx = i_subgrid_idx + 1
-       j_subgrid_idx = nsubgrid + 1
+       j_subgrid_idx = CT_NSUBGRID + 1
        k_subgrid_idx = k_subgrid_idx + 1
 
        ! Compute right coarse Y flux
@@ -4253,19 +4284,19 @@ contains
 #endif
        do i = 2*i_subgrid_idx - 2, 2*i_subgrid_idx - 1
           do k = 2*k_subgrid_idx - 2, 2*k_subgrid_idx - 1
-             flux%density    = flux%density    + fluxes_y%density   (i, 2*nsubgrid, k) * coarse_flux_scale
-             flux%momentum_x = flux%momentum_x + fluxes_y%velocity_x(i, 2*nsubgrid, k) * coarse_flux_scale
-             flux%momentum_y = flux%momentum_y + fluxes_y%velocity_y(i, 2*nsubgrid, k) * coarse_flux_scale
-             flux%momentum_z = flux%momentum_z + fluxes_y%velocity_z(i, 2*nsubgrid, k) * coarse_flux_scale
-             flux%energy     = flux%energy     + fluxes_y%pressure  (i, 2*nsubgrid, k) * coarse_flux_scale
+             flux%density    = flux%density    + fluxes_y%density   (i, 2*CT_NSUBGRID, k) * coarse_flux_scale
+             flux%momentum_x = flux%momentum_x + fluxes_y%velocity_x(i, 2*CT_NSUBGRID, k) * coarse_flux_scale
+             flux%momentum_y = flux%momentum_y + fluxes_y%velocity_y(i, 2*CT_NSUBGRID, k) * coarse_flux_scale
+             flux%momentum_z = flux%momentum_z + fluxes_y%velocity_z(i, 2*CT_NSUBGRID, k) * coarse_flux_scale
+             flux%energy     = flux%energy     + fluxes_y%pressure  (i, 2*CT_NSUBGRID, k) * coarse_flux_scale
 #if NENER>0
              do irad = 1, nener
-                flux%erad(irad) = flux%erad(irad) + fluxes_y%prad(i,2*nsubgrid,k,irad)*coarse_flux_scale
+                flux%erad(irad) = flux%erad(irad) + fluxes_y%prad(i,2*CT_NSUBGRID,k,irad)*coarse_flux_scale
              end do
 #endif
 #if NVAR>5+NENER
              do n = 1, nscalar
-                fs(n) = fs(n) + fluxes_y%scalar(i,2*nsubgrid,k,n)*coarse_flux_scale
+                fs(n) = fs(n) + fluxes_y%scalar(i,2*CT_NSUBGRID,k,n)*coarse_flux_scale
              end do
 #endif
           end do
@@ -4302,7 +4333,7 @@ contains
 
        ! Compute the subgrid indices in the interface
        work_idx = thread_idx - 4 * interface_array_size
-       call index_1Dto2D(work_idx, nsubgrid, i_subgrid_idx, j_subgrid_idx)
+       call index_1Dto2D(work_idx, CT_NSUBGRID, i_subgrid_idx, j_subgrid_idx)
        i_subgrid_idx = i_subgrid_idx + 1
        j_subgrid_idx = j_subgrid_idx + 1
        k_subgrid_idx = 0
@@ -4370,10 +4401,10 @@ contains
 
        ! Compute the subgrid indices in the interface
        work_idx = thread_idx - 5 * interface_array_size
-       call index_1Dto2D(work_idx, nsubgrid, i_subgrid_idx, j_subgrid_idx)
+       call index_1Dto2D(work_idx, CT_NSUBGRID, i_subgrid_idx, j_subgrid_idx)
        i_subgrid_idx = i_subgrid_idx + 1
        j_subgrid_idx = j_subgrid_idx + 1
-       k_subgrid_idx = nsubgrid + 1
+       k_subgrid_idx = CT_NSUBGRID + 1
 
        ! Compute right coarse Z flux
        flux%density    = 0_dp
@@ -4393,19 +4424,19 @@ contains
 #endif
        do i = 2*i_subgrid_idx - 2, 2*i_subgrid_idx - 1
           do j = 2*j_subgrid_idx - 2, 2*j_subgrid_idx - 1
-             flux%density    = flux%density    + fluxes_z%density   (i, j, 2*nsubgrid) * coarse_flux_scale
-             flux%momentum_x = flux%momentum_x + fluxes_z%velocity_x(i, j, 2*nsubgrid) * coarse_flux_scale
-             flux%momentum_y = flux%momentum_y + fluxes_z%velocity_y(i, j, 2*nsubgrid) * coarse_flux_scale
-             flux%momentum_z = flux%momentum_z + fluxes_z%velocity_z(i, j, 2*nsubgrid) * coarse_flux_scale
-             flux%energy     = flux%energy     + fluxes_z%pressure  (i, j, 2*nsubgrid) * coarse_flux_scale
+             flux%density    = flux%density    + fluxes_z%density   (i, j, 2*CT_NSUBGRID) * coarse_flux_scale
+             flux%momentum_x = flux%momentum_x + fluxes_z%velocity_x(i, j, 2*CT_NSUBGRID) * coarse_flux_scale
+             flux%momentum_y = flux%momentum_y + fluxes_z%velocity_y(i, j, 2*CT_NSUBGRID) * coarse_flux_scale
+             flux%momentum_z = flux%momentum_z + fluxes_z%velocity_z(i, j, 2*CT_NSUBGRID) * coarse_flux_scale
+             flux%energy     = flux%energy     + fluxes_z%pressure  (i, j, 2*CT_NSUBGRID) * coarse_flux_scale
 #if NENER>0
              do irad = 1, nener
-                flux%erad(irad) = flux%erad(irad) + fluxes_z%prad(i,j,2*nsubgrid,irad)*coarse_flux_scale
+                flux%erad(irad) = flux%erad(irad) + fluxes_z%prad(i,j,2*CT_NSUBGRID,irad)*coarse_flux_scale
              end do
 #endif
 #if NVAR>5+NENER
              do n = 1, nscalar
-                fs(n) = fs(n) + fluxes_z%scalar(i,j,2*nsubgrid,n)*coarse_flux_scale
+                fs(n) = fs(n) + fluxes_z%scalar(i,j,2*CT_NSUBGRID,n)*coarse_flux_scale
              end do
 #endif
           end do
@@ -4738,31 +4769,31 @@ contains
 
   ! Zero edge EMF when any adjacent cell is refined.
   attributes(device) subroutine zero_fine_emf(refined, emfx, emfy, emfz, thread_idx)
-    logical(kind=1), intent(in) :: refined(1:2*nsubgrid+2, 1:2*nsubgrid+2, 1:2*nsubgrid+2)
+    logical(kind=1), intent(in) :: refined(1:2*CT_NSUBGRID+2, 1:2*CT_NSUBGRID+2, 1:2*CT_NSUBGRID+2)
     type(subgrid_2x3x3edge_primitive), intent(inout) :: emfx
     type(subgrid_3x2x3edge_primitive), intent(inout) :: emfy
     type(subgrid_3x3x2edge_primitive), intent(inout) :: emfz
     integer, value :: thread_idx
     integer :: work_idx, emf_size, I, J, K, X, Y, Z
 
-    emf_size = (2*nsubgrid+1)**2 * (2*nsubgrid)   ! 18 edges per orientation
+    emf_size = (2*CT_NSUBGRID+1)**2 * (2*CT_NSUBGRID)   ! 18 edges per orientation
 
     do work_idx = thread_idx, emf_size*3 - 1, blockDim%x
        if (work_idx < emf_size) then
           ! Edges parallel to z: I,J in [0,2*nsubgrid], K in [0,2*nsubgrid-1].
-          call index_1Dto3D(work_idx, 2*nsubgrid+1, 2*nsubgrid+1, I, J, K)
+          call index_1Dto3D(work_idx, 2*CT_NSUBGRID+1, 2*CT_NSUBGRID+1, I, J, K)
           X = I+2; Y = J+2; Z = K+2
           if (refined(X-1,Y-1,Z) .or. refined(X,Y-1,Z) .or. &
                & refined(X-1,Y,Z) .or. refined(X,Y,Z)) emfz%edge_e(I,J,K) = 0_dp
        else if (work_idx < 2*emf_size) then
           ! Edges parallel to y: I,K in [0,2*nsubgrid], J in [0,2*nsubgrid-1].
-          call index_1Dto3D(work_idx - emf_size, 2*nsubgrid+1, 2*nsubgrid, I, J, K)
+          call index_1Dto3D(work_idx - emf_size, 2*CT_NSUBGRID+1, 2*CT_NSUBGRID, I, J, K)
           X = I+2; Y = J+2; Z = K+2
           if (refined(X-1,Y,Z-1) .or. refined(X,Y,Z-1) .or. &
                & refined(X-1,Y,Z) .or. refined(X,Y,Z)) emfy%edge_e(I,J,K) = 0_dp
        else
           ! Edges parallel to x: J,K in [0,2*nsubgrid], I in [0,2*nsubgrid-1].
-          call index_1Dto3D(work_idx - 2*emf_size, 2*nsubgrid, 2*nsubgrid+1, I, J, K)
+          call index_1Dto3D(work_idx - 2*emf_size, 2*CT_NSUBGRID, 2*CT_NSUBGRID+1, I, J, K)
           X = I+2; Y = J+2; Z = K+2
           if (refined(X,Y-1,Z-1) .or. refined(X,Y,Z-1) .or. &
                & refined(X,Y-1,Z) .or. refined(X,Y,Z)) emfx%edge_e(I,J,K) = 0_dp
@@ -4783,22 +4814,22 @@ contains
     integer :: work_idx, emf_size, I, J, K, X, Y, Z
     real(kind=dp) :: fact
 
-    emf_size = (2*nsubgrid+1)**2 * (2*nsubgrid)
+    emf_size = (2*CT_NSUBGRID+1)**2 * (2*CT_NSUBGRID)
     fact = etamag/dx
 
     do work_idx = thread_idx, emf_size*3 - 1, blockDim%x
        if (work_idx < emf_size) then
-          call index_1Dto3D(work_idx, 2*nsubgrid+1, 2*nsubgrid+1, I, J, K)
+          call index_1Dto3D(work_idx, 2*CT_NSUBGRID+1, 2*CT_NSUBGRID+1, I, J, K)
           X = I+2; Y = J+2; Z = K+2
           emfz%edge_e(I,J,K) = emfz%edge_e(I,J,K) - fact * &
                & ( (bf%by(X,Y,Z)-bf%by(X-1,Y,Z)) - (bf%bx(X,Y,Z)-bf%bx(X,Y-1,Z)) )
        else if (work_idx < 2*emf_size) then
-          call index_1Dto3D(work_idx - emf_size, 2*nsubgrid+1, 2*nsubgrid, I, J, K)
+          call index_1Dto3D(work_idx - emf_size, 2*CT_NSUBGRID+1, 2*CT_NSUBGRID, I, J, K)
           X = I+2; Y = J+2; Z = K+2
           emfy%edge_e(I,J,K) = emfy%edge_e(I,J,K) - fact * &
                & ( (bf%bx(X,Y,Z)-bf%bx(X,Y,Z-1)) - (bf%bz(X,Y,Z)-bf%bz(X-1,Y,Z)) )
        else
-          call index_1Dto3D(work_idx - 2*emf_size, 2*nsubgrid, 2*nsubgrid+1, I, J, K)
+          call index_1Dto3D(work_idx - 2*emf_size, 2*CT_NSUBGRID, 2*CT_NSUBGRID+1, I, J, K)
           X = I+2; Y = J+2; Z = K+2
           emfx%edge_e(I,J,K) = emfx%edge_e(I,J,K) - fact * &
                & ( (bf%bz(X,Y,Z)-bf%bz(X,Y-1,Z)) - (bf%by(X,Y,Z)-bf%by(X,Y,Z-1)) )
@@ -5167,14 +5198,39 @@ contains
 
   ! Keep global indices for state. The halo kernel has validated the off-chunk indices.
   ! Products hold the chunk's octs, other real owners, then ghosts.
-  attributes(device) subroutine uct_load_nbor(nbor, slot, subgrid, snbor, pnbor, thread_idx)
+  attributes(device) subroutine uct_load_nbor(nbor, slot, subgrid, snbor, pnbor, thread_idx &
+#ifdef PAPER_UCT_TILED_UPDATE
+       & , tile &
+#endif
+       & )
     integer, device :: nbor(subgridsize,*)
     integer, device :: slot(*)
     integer, value :: subgrid, thread_idx
     integer :: snbor(subgridsize), pnbor(subgridsize)
     integer :: w, oct_idx, idx
+#ifdef PAPER_UCT_TILED_UPDATE
+    integer, intent(in), optional :: tile
+    integer, parameter :: axis = nsubgrid/CT_NSUBGRID, pitch = CT_NSUBGRID+2
+    integer :: local_idx, offset, i, j, k
+
+    offset = 0
+    if (present(tile)) then
+       call index_1Dto3D(tile, axis, axis, i, j, k)
+       offset = CT_NSUBGRID*(i + nsubgridp2*j + nsubgridp2sq*k)
+    endif
+    ! Use the subgrid pitches in the tile's shared stencil so every update
+    ! and reflux helper keeps the same neighbor addressing.
+    do w = thread_idx+1, merge(pitch**3,subgridsize,present(tile)), blockDim%x
+       local_idx = w
+       if (present(tile)) then
+          call index_1Dto3D(w-1, pitch, pitch, i, j, k)
+          local_idx = 1 + i + nsubgridp2*j + nsubgridp2sq*k
+       endif
+       oct_idx = nbor(local_idx+offset,subgrid)
+#else
     do w = thread_idx+1, subgridsize, blockDim%x
        oct_idx = nbor(w,subgrid)
+#endif
        idx = oct_idx - (uct_chunk%first-1)*nsubgridtondim
        if (idx < 1 .or. idx > uct_chunk%count*nsubgridtondim) then
           idx = slot(uct_halo_key(oct_idx))
@@ -5184,8 +5240,13 @@ contains
              idx = uct_chunk%nface*nsubgridtondim + idx
           endif
        endif
+#ifdef PAPER_UCT_TILED_UPDATE
+       snbor(local_idx) = oct_idx
+       pnbor(local_idx) = idx
+#else
        snbor(w) = oct_idx
        pnbor(w) = idx
+#endif
     end do
   end subroutine uct_load_nbor
 
@@ -5235,19 +5296,32 @@ contains
     real(kind=dp), value :: gamma, smallr, smallc2, smax_cap
     real(kind=dp), device :: gamma_rad(1:nener+1)
     logical, value :: induction
+#if NVAR>5+NENER
+    real(kind=dp) :: fscal(1:nscalar)
+    integer :: n, base
+#endif
+
+    call store_uct_gas_fluxes(fface, products, oct_idx, cell_idx, orientation, induction)
+#if NVAR>5+NENER
+    call uct_scalar_fluxes(lx, rx, ly, ry, lz, rz, orientation, i, j, k, ql, qr, fface, solver, &
+         & gamma, gamma_rad, smallr, smallc2, smax_cap, fscal)
+    if (induction) fscal = 0.0_dp
+    base = orientation*uct_product_fields
+    do n = 1, nscalar
+       products(cell_idx, base+5+nener+n, oct_idx) = fscal(n)
+    end do
+#endif
+  end subroutine store_uct_fluxes
+
+  attributes(device) subroutine store_uct_gas_fluxes(fface, products, oct_idx, cell_idx, orientation, induction)
+    type(conserved_t), intent(in) :: fface
+    real(kind=dp), device :: products(1:twotondim,1:3*uct_product_fields,*)
+    integer, value :: oct_idx, cell_idx, orientation
+    logical, value :: induction
     type(conserved_t) :: flux
     integer :: base
 #if NENER>0
     integer :: irad
-#endif
-#if NVAR>5+NENER
-    real(kind=dp) :: fscal(1:nscalar)
-    integer :: n
-#endif
-
-#if NVAR>5+NENER
-    call uct_scalar_fluxes(lx, rx, ly, ry, lz, rz, orientation, i, j, k, ql, qr, fface, solver, &
-         & gamma, gamma_rad, smallr, smallc2, smax_cap, fscal)
 #endif
     flux = uct_unrotate_flux(fface, orientation)
     if (induction) then
@@ -5255,9 +5329,6 @@ contains
        flux%momentum_z = 0.0_dp; flux%energy = 0.0_dp
 #if NENER>0
        flux%erad = 0.0_dp
-#endif
-#if NVAR>5+NENER
-       fscal = 0.0_dp
 #endif
     endif
     base = orientation*uct_product_fields
@@ -5271,12 +5342,7 @@ contains
        products(cell_idx, base+5+irad, oct_idx) = flux%erad(irad)
     end do
 #endif
-#if NVAR>5+NENER
-    do n = 1, nscalar
-       products(cell_idx, base+5+nener+n, oct_idx) = fscal(n)
-    end do
-#endif
-  end subroutine store_uct_fluxes
+  end subroutine store_uct_gas_fluxes
 
   attributes(device) subroutine store_uct_record(products, cell_idx, oct_idx, orientation, record)
     real(kind=dp), device :: products(1:twotondim,1:3*uct_product_fields,*)
@@ -5291,6 +5357,23 @@ contains
     products(cell_idx, base+5, oct_idx) = record%vt2
     products(cell_idx, base+6, oct_idx) = record%Bn
   end subroutine store_uct_record
+
+  ! Neighboring subgrids can compute the same ghost record concurrently.
+  attributes(device) subroutine store_uct_ghost_record(products, cell_idx, oct_idx, orientation, record)
+    real(kind=dp), device :: products(1:twotondim,1:3*uct_product_fields,*)
+    integer, value :: cell_idx, oct_idx, orientation
+    type(uct_record_t), intent(in) :: record
+    integer :: base
+    real(kind=dp) :: old
+
+    base = orientation*uct_product_fields + uct_product_record
+    old = atomicexch(products(cell_idx, base+1, oct_idx), record%aL)
+    old = atomicexch(products(cell_idx, base+2, oct_idx), record%dL)
+    old = atomicexch(products(cell_idx, base+3, oct_idx), record%dR)
+    old = atomicexch(products(cell_idx, base+4, oct_idx), record%vt1)
+    old = atomicexch(products(cell_idx, base+5, oct_idx), record%vt2)
+    old = atomicexch(products(cell_idx, base+6, oct_idx), record%Bn)
+  end subroutine store_uct_ghost_record
 
   attributes(device) function uct_face_record(products, nbor, orientation, normal, t1, t2) result(record)
     real(kind=dp), device :: products(1:twotondim,1:3*uct_product_fields,*)
@@ -5341,10 +5424,18 @@ contains
 
   ! Cell (i,j,k) of item work_idx of the face-B index set: the cells 2..2*nsubgrid+2, then the
   ! layers 0, 1 and 2*nsubgrid+3 in x (slab 0), y and z, which skip their own normal faces.
-  attributes(device) subroutine uct_bn_cell(work_idx, i, j, k, slab)
+  attributes(device) subroutine uct_bn_cell(work_idx, i, j, k, slab &
+#ifdef PAPER_UCT_TILED_UPDATE
+       & , nc &
+#endif
+       & )
     integer, value :: work_idx
     integer, intent(out) :: i, j, k, slab
+#ifdef PAPER_UCT_TILED_UPDATE
+    integer, value :: nc
+#else
     integer, parameter :: nc = 2*nsubgrid+1
+#endif
     integer :: w2, a, b, c, outer
     slab = -1
     if (work_idx < nc**3) then
@@ -5355,7 +5446,7 @@ contains
        slab = w2/(3*nc**2)
        call index_1Dto3D(mod(w2, 3*nc**2), 3, nc, a, b, c)
        outer = a
-       if (a == 2) outer = 2*nsubgrid+3
+       if (a == 2) outer = nc+2
        if (slab == 0) then
           i = outer; j = b + 2; k = c + 2
        else if (slab == 1) then
@@ -5375,9 +5466,19 @@ contains
     type(subgrid_face_b_t), intent(inout) :: bf
     integer, value :: thread_idx
     integer :: work_idx, slab, i, j, k, cell_idx, oct_idx
+#ifdef PAPER_UCT_TILED_UPDATE
+    integer, parameter :: nc = 2*CT_NSUBGRID+1
+    integer, parameter :: update_bn_cells = nc**3 + 9*nc**2
+#else
+    integer, parameter :: update_bn_cells = uct_bn_cells
+#endif
 
-    do work_idx = thread_idx, uct_bn_cells - 1, blockDim%x
-       call uct_bn_cell(work_idx, i, j, k, slab)
+    do work_idx = thread_idx, update_bn_cells - 1, blockDim%x
+       call uct_bn_cell(work_idx, i, j, k, slab &
+#ifdef PAPER_UCT_TILED_UPDATE
+            & , nc &
+#endif
+            & )
        cell_idx = 1 + mod(i,2) + 2*mod(j,2) + 4*mod(k,2)
        oct_idx = nbor(1 + i/2 + nsubgridp2*(j/2) + nsubgridp2sq*(k/2))
        if (slab /= 0) bf%bx(i,j,k) = products(cell_idx, uct_product_bn, oct_idx)
@@ -5398,7 +5499,11 @@ contains
     real(kind=dp) :: old
 
     do work_idx = thread_idx, uct_bn_cells - 1, blockDim%x
-       call uct_bn_cell(work_idx, i, j, k, slab)
+       call uct_bn_cell(work_idx, i, j, k, slab &
+#ifdef PAPER_UCT_TILED_UPDATE
+            & , 2*nsubgrid+1 &
+#endif
+            & )
        ib = mod(i,2); jb = mod(j,2); kb = mod(k,2)
        cell_idx = 1 + ib + 2*jb + 4*kb
        ind = 1 + i/2 + nsubgridp2*(j/2) + nsubgridp2sq*(k/2)
@@ -5429,10 +5534,10 @@ contains
     integer :: n
 #endif
 
-    nface = (2*nsubgrid+1)*(2*nsubgrid)**2
+    nface = (2*CT_NSUBGRID+1)*(2*CT_NSUBGRID)**2
     do work_idx = thread_idx, 3*nface - 1, blockDim%x
        if (work_idx < nface) then
-          call index_1Dto3D(work_idx, 2*nsubgrid+1, 2*nsubgrid, i, j, k)
+          call index_1Dto3D(work_idx, 2*CT_NSUBGRID+1, 2*CT_NSUBGRID, i, j, k)
           call uct_face_owner(nbor, 0, i, j, k, oct_idx, cell_idx)
           b = 0
           lx%density(i,j,k) = products(cell_idx, b+1, oct_idx); lx%velocity_x(i,j,k) = products(cell_idx, b+2, oct_idx)
@@ -5449,7 +5554,7 @@ contains
           end do
 #endif
        else if (work_idx < 2*nface) then
-          call index_1Dto3D(work_idx - nface, 2*nsubgrid, 2*nsubgrid+1, i, j, k)
+          call index_1Dto3D(work_idx - nface, 2*CT_NSUBGRID, 2*CT_NSUBGRID+1, i, j, k)
           call uct_face_owner(nbor, 1, j, i, k, oct_idx, cell_idx)
           b = uct_product_fields
           ly%density(i,j,k) = products(cell_idx, b+1, oct_idx); ly%velocity_x(i,j,k) = products(cell_idx, b+2, oct_idx)
@@ -5466,7 +5571,7 @@ contains
           end do
 #endif
        else
-          call index_1Dto3D(work_idx - 2*nface, 2*nsubgrid, 2*nsubgrid, i, j, k)
+          call index_1Dto3D(work_idx - 2*nface, 2*CT_NSUBGRID, 2*CT_NSUBGRID, i, j, k)
           call uct_face_owner(nbor, 2, k, i, j, oct_idx, cell_idx)
           b = 2*uct_product_fields
           lz%density(i,j,k) = products(cell_idx, b+1, oct_idx); lz%velocity_x(i,j,k) = products(cell_idx, b+2, oct_idx)
@@ -5501,10 +5606,10 @@ contains
     type(uct_record_t) :: f1lo, f1hi, f2lo, f2hi
     real(kind=dp) :: v1L, v1R, b2L, b2R, v2L, v2R, b1L, b1R
 
-    emf_size = (2*nsubgrid+1)**2*(2*nsubgrid)
+    emf_size = (2*CT_NSUBGRID+1)**2*(2*CT_NSUBGRID)
     do work_idx = thread_idx, 3*emf_size - 1, blockDim%x
        if (work_idx < emf_size) then
-          call index_1Dto3D(work_idx, 2*nsubgrid+1, 2*nsubgrid+1, I, J, K)
+          call index_1Dto3D(work_idx, 2*CT_NSUBGRID+1, 2*CT_NSUBGRID+1, I, J, K)
           f1lo = uct_face_record(products, nbor, 0, I, J-1, K)
           f1hi = uct_face_record(products, nbor, 0, I, J, K)
           f2lo = uct_face_record(products, nbor, 1, J, I-1, K)
@@ -5515,7 +5620,7 @@ contains
           call face_b_pair(bf, 0, I, J, K, 1, slope_mag, b1L, b1R)
           emfz%edge_e(I,J,K) = uct_edge_emf(f1lo, f1hi, f2lo, f2hi, v1L, v1R, b2L, b2R, v2L, v2R, b1L, b1R)
        else if (work_idx < 2*emf_size) then
-          call index_1Dto3D(work_idx - emf_size, 2*nsubgrid+1, 2*nsubgrid, I, J, K)
+          call index_1Dto3D(work_idx - emf_size, 2*CT_NSUBGRID+1, 2*CT_NSUBGRID, I, J, K)
           f1lo = uct_face_record(products, nbor, 2, K, I-1, J)
           f1hi = uct_face_record(products, nbor, 2, K, I, J)
           f2lo = uct_face_record(products, nbor, 0, I, J, K-1)
@@ -5526,7 +5631,7 @@ contains
           call face_b_pair(bf, 2, K, I, J, 1, slope_mag, b1L, b1R)
           emfy%edge_e(I,J,K) = uct_edge_emf(f1lo, f1hi, f2lo, f2hi, v1L, v1R, b2L, b2R, v2L, v2R, b1L, b1R)
        else
-          call index_1Dto3D(work_idx - 2*emf_size, 2*nsubgrid, 2*nsubgrid+1, I, J, K)
+          call index_1Dto3D(work_idx - 2*emf_size, 2*CT_NSUBGRID, 2*CT_NSUBGRID+1, I, J, K)
           f1lo = uct_face_record(products, nbor, 1, J, I, K-1)
           f1hi = uct_face_record(products, nbor, 1, J, I, K)
           f2lo = uct_face_record(products, nbor, 2, K, I, J-1)
@@ -5586,12 +5691,11 @@ contains
     real(kind=dp), device :: gamma_rad(1:nener+1)
     logical, value :: induction
     integer, parameter :: m = 2*nsubgrid
-    integer :: w, c, orientation, normal, t1, t2, i, j, k, oct_idx, cell_idx, base
+    integer :: w, c, orientation, normal, t1, t2, i, j, k, oct_idx, cell_idx
     integer :: solver
     type(primitive_t) :: ql, qr
     type(conserved_t) :: flux
     type(uct_record_t) :: record
-    real(kind=dp) :: old
 
     do w = thread_idx, nlist - 1, blockDim%x
        c = slist(w+1)
@@ -5613,21 +5717,14 @@ contains
        flux = uct_face_solve(ql, qr, gamma, gamma_rad, smallr, smallc2, smax_cap, record, solver)
        if (c < 3*m**2) call store_uct_fluxes(lx, rx, ly, ry, lz, rz, orientation, i, j, k, ql, qr, flux, solver, &
             & products, oct_idx, cell_idx, gamma, gamma_rad, smallr, smallc2, smax_cap, induction)
-       ! Every subgrid next to the ghost oct stores this record, with the same values: atomic
-       ! exchanges keep the concurrent stores well defined.
-       base = orientation*uct_product_fields + uct_product_record
-       old = atomicexch(products(cell_idx, base+1, oct_idx), record%aL)
-       old = atomicexch(products(cell_idx, base+2, oct_idx), record%dL)
-       old = atomicexch(products(cell_idx, base+3, oct_idx), record%dR)
-       old = atomicexch(products(cell_idx, base+4, oct_idx), record%vt1)
-       old = atomicexch(products(cell_idx, base+5, oct_idx), record%vt2)
-       old = atomicexch(products(cell_idx, base+6, oct_idx), record%Bn)
+       call store_uct_ghost_record(products, cell_idx, oct_idx, orientation, record)
     end do
   end subroutine solve_uct_ghost_faces
 
 #endif
 
 #ifdef MHD
+#ifndef PAPER
   ! Coefficient on an edge times scale from the reciprocal coefficients of the four cells sharing
   ! it: the harmonic mean, which is exact for a jump between two cells in the plane of the edge.
   attributes(device) function nimhd_edge_eta(c1, c2, c3, c4, scale) result(eta)
@@ -6062,6 +6159,7 @@ contains
     end do
     call syncthreads()
   end subroutine nimhd_scale_fluxes
+#endif
 
   attributes(device) subroutine coarse_emf_update(grid, bnew, father, nbor, emfx, emfy, emfz, &
        & thread_idx, ngridmax, dtdx)
@@ -6081,10 +6179,9 @@ contains
 
     ! Coarse/fine EMF correction at oct boundary edges: one thread per oct and edge
     ! orientation, counted from the last thread (the flux corrections use the first ones).
-    ! MHD runs with nsubgrid <= 2, so the 3*nsubgrid**3 tasks fit in one pass of the block.
     work_idx = blockDim%x - 1 - thread_idx
-    if (work_idx < 3*nsubgridtondim) then
-       call index_1Dto3D(work_idx/3, nsubgrid, nsubgrid, i_subgrid_idx, j_subgrid_idx, k_subgrid_idx)
+    if (work_idx < 3*CT_NSUBGRIDTONDIM) then
+       call index_1Dto3D(work_idx/3, CT_NSUBGRID, CT_NSUBGRID, i_subgrid_idx, j_subgrid_idx, k_subgrid_idx)
        i = 2*i_subgrid_idx; j = 2*j_subgrid_idx; k = 2*k_subgrid_idx
        i_subgrid_idx = i_subgrid_idx + 1
        j_subgrid_idx = j_subgrid_idx + 1
@@ -6223,6 +6320,7 @@ contains
     end if
   end subroutine coarse_emf_update
 
+#ifndef PAPER
   attributes(device) subroutine nimhd_zero_energy_fluxes(fluxes_x, fluxes_y, fluxes_z, thread_idx)
     real(kind=dp), intent(inout) :: fluxes_x(0:2*nsubgrid,0:2*nsubgrid-1,0:2*nsubgrid-1)
     real(kind=dp), intent(inout) :: fluxes_y(0:2*nsubgrid-1,0:2*nsubgrid,0:2*nsubgrid-1)
@@ -6510,7 +6608,7 @@ contains
        info = atomicmin(data_out(1), dt_loc)
     endif
   end subroutine nimhd_dt_kernel
-
+#endif
 #endif
 
   ! =========================================================================
@@ -6958,6 +7056,7 @@ contains
     end do
   end subroutine restrict_face_b
 
+#ifndef PAPER
   ! Scratch arrays of the split non-ideal MHD solver when all levels are advanced together:
   ! mode 1 resets the energy accumulator unew(:,5), mode 2 resets bcf, mode 3 adds unew(:,5)
   ! to the total energy.
@@ -6991,6 +7090,7 @@ contains
     father_idx = father(oct_idx)
     call restrict_face_b(b, oct_idx, parent_cell_idx(grid(oct_idx)%ckey, grid(father_idx)%ckey), father_idx)
   end subroutine nimhd_restrict_b_kernel
+#endif
 #endif
 
   attributes(global) subroutine upload_kernel(grid, father, uold, bold, head_idx, num_octs, &
@@ -8064,9 +8164,15 @@ contains
   ! =========================================================================
 
 #ifdef PAPER
-#if NVAR != 5 || NDIM != 3 || defined(MHD)
-#error "PAPER requires 3D hydrodynamics with five conserved variables"
+#if NDIM != 3 || NVAR != 5 || NENER != 0
+#error "PAPER requires 3D with five conserved variables"
 #endif
+#ifdef MHD
+#include "gpu_paper_mhd.cuf"
+#endif
+#endif
+
+#if defined(PAPER) && !defined(MHD)
 
   attributes(device) function paper_primitive(uold, f, constant_gravity, cell, oct_idx, gamma, smallr, smallp, hdt) result(q)
     real(dp), device :: uold(1:twotondim,1:nvar,*), f(1:twotondim,1:ndim,*), constant_gravity(3)
@@ -8707,7 +8813,6 @@ contains
 #endif
   ! =========================================================================
 
-#ifndef PAPER
 #ifdef MHD
   ! slot(key) holds the rank of the earliest group reading this owner. A thread that raises
   ! the rank moves the charge from the previous reader, or from the owner's own group.
@@ -8807,7 +8912,6 @@ contains
     call set_uct_ghost_face_bn(products, bold, snbor, pnbor, thread_idx)
   end subroutine uct_ghost_bn_kernel
 
-#endif
 #endif
 
   !
@@ -9100,8 +9204,152 @@ contains
 
 #endif
 
-#ifndef PAPER
 #ifdef MHD
+
+#ifdef PAPER
+  ! The right cell owns the low face. Tiles share predictor halos, and only the
+  ! boundary tiles solve the ghost faces beyond the subgrid.
+  attributes(device) subroutine paper_uct_faces(uold, bold, f, constant_gravity, snbor, pnbor, &
+       & products, smem, product_offset, gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, &
+       & slope, slope_mag, induction, ghost)
+    real(dp), device :: uold(1:twotondim,1:nvar,*), bold(1:twotondim,1:6,*)
+    real(dp), device :: f(1:twotondim,1:ndim,*), constant_gravity(3), gamma_rad(1:nener+1)
+    real(dp), device :: products(1:twotondim,1:3*uct_product_fields,*)
+    integer, intent(in) :: snbor(subgridsize), pnbor(subgridsize)
+    type(paper_mhd_storage_t), intent(inout) :: smem
+    integer, value :: product_offset, slope, slope_mag
+    real(dp), value :: gamma, smallr, smallc2, dt, dx, smax_cap
+    logical, value :: induction, ghost
+    integer, parameter :: m = paper_mhd_m, tile = paper_mhd_tile, axis = m/tile
+    integer :: xoff, yoff, k, kmax, w, i, j, ix, iy, oct_idx, cell_idx, product_oct
+    integer :: orientation, normal, transverse, nhalo, il, jl, left_plane, plane, solver
+    integer :: first_cell, width, plane_cells
+    real(dp) :: dtdx, smallp
+    type(primitive_t) :: ql, qr
+    type(conserved_t) :: flux
+    type(uct_record_t) :: record
+
+    xoff = tile*mod(blockIdx%y-1, axis)
+    yoff = tile*((blockIdx%y-1)/axis)
+    dtdx = dt/dx
+    smallp = smallr*smallc2
+    kmax = merge(m+2,m+1,ghost)
+    first_cell = merge(1,2,ghost)
+    width = merge(tile+2,tile,ghost)
+    plane_cells = width**2
+    call paper_mhd_load_plane(uold, bold, f, constant_gravity, snbor, smem, xoff, yoff, 0, gamma, smallr, smallc2, dt)
+    call paper_mhd_load_plane(uold, bold, f, constant_gravity, snbor, smem, xoff, yoff, 1, gamma, smallr, smallc2, dt)
+    do k = 1, kmax
+       call paper_mhd_load_plane(uold, bold, f, constant_gravity, snbor, smem, xoff, yoff, k+1, gamma, smallr, smallc2, dt)
+       call syncthreads()
+       call paper_mhd_trace_plane(smem, k, gamma, dtdx, slope, slope_mag, induction)
+       call syncthreads()
+       plane = mod(k,2)
+       do w = threadIdx%x-1, 3*plane_cells-1, blockDim%x
+          if (k == 1 .and. .not. ghost) exit
+          orientation = w/plane_cells
+          call index_1Dto2D(mod(w,plane_cells), width, i, j)
+          i = i+first_cell; j = j+first_cell
+          ix = xoff+i
+          iy = yoff+j
+          if (ghost) then
+             if (i == 1 .and. ix /= 1) cycle
+             if (j == 1 .and. iy /= 1) cycle
+             if (i == tile+2 .and. ix /= m+2) cycle
+             if (j == tile+2 .and. iy /= m+2) cycle
+          endif
+          il = i; jl = j; left_plane = plane
+          select case (orientation)
+          case (0)
+             il = i-1
+             normal = ix-2
+          case (1)
+             jl = j-1
+             normal = iy-2
+          case (2)
+             left_plane = 1-plane
+             normal = k-2
+          end select
+          if (ghost) then
+             ! A high face needs gas fluxes. A face on a transverse halo
+             ! strip feeds the edge EMF and needs only a record.
+             if (normal < 0) cycle
+             nhalo = merge(1,0,ix == 1 .or. ix == m+2) + merge(1,0,iy == 1 .or. iy == m+2) + merge(1,0,k == 1 .or. k == m+2)
+             transverse = nhalo - merge(1,0,normal == m)
+             if (transverse > 1 .or. (transverse == 0 .and. normal /= m)) cycle
+          endif
+          call paper_mhd_cell(snbor, ix, iy, k, oct_idx, cell_idx)
+          if (ghost) then
+             if (uct_real_oct(oct_idx)) cycle
+             call paper_mhd_cell(pnbor, ix, iy, k, product_oct, cell_idx)
+          else
+             product_oct = oct_idx + product_offset
+          endif
+          ql = uct_rotate_face(paper_mhd_face_state(smem%state(il,jl,left_plane), orientation, 1, smallr, smallp), orientation)
+          qr = uct_rotate_face(paper_mhd_face_state(smem%state(i,j,plane), orientation, -1, smallr, smallp), orientation)
+          flux = uct_face_solve(ql, qr, gamma, gamma_rad, smallr, smallc2, smax_cap, record, solver)
+          if (ghost) then
+             if (transverse == 0) call store_uct_gas_fluxes(flux, products, product_oct, cell_idx, orientation, induction)
+             call store_uct_ghost_record(products, cell_idx, product_oct, orientation, record)
+          else
+             call store_uct_gas_fluxes(flux, products, product_oct, cell_idx, orientation, induction)
+             call store_uct_record(products, cell_idx, product_oct, orientation, record)
+          endif
+       end do
+       call syncthreads()
+    end do
+  end subroutine paper_uct_faces
+
+  attributes(global) subroutine uct_face_kernel(grid, uold, bold, f, nbor, products, &
+       & halo, gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, slope_mag, &
+       & induction, constant_gravity)
+    type(oct), device :: grid(*)
+    integer, device :: nbor(1:subgridsize,*), halo(*)
+    real(dp), device :: uold(1:twotondim,1:nvar,*), bold(1:twotondim,1:6,*)
+    real(dp), device :: f(1:twotondim,1:ndim,*), constant_gravity(3), gamma_rad(1:nener+1)
+    real(dp), device :: products(1:twotondim,1:3*uct_product_fields,*)
+    real(dp), value :: gamma, smallr, smallc2, dt, dx, smax_cap
+    integer, value :: slope, slope_mag
+    logical, value :: induction
+    type(paper_mhd_storage_t), shared :: smem(*)
+    integer, shared :: snbor(subgridsize)
+    integer :: subgrid_idx, product_offset, w
+
+    if (blockIdx%x <= uct_chunk%count) then
+       subgrid_idx = uct_chunk%first + (blockIdx%x-1)
+    else
+       subgrid_idx = halo(blockIdx%x-uct_chunk%count)
+    endif
+    product_offset = (blockIdx%x-subgrid_idx)*nsubgridtondim
+    do w = threadIdx%x, subgridsize, blockDim%x
+       snbor(w) = nbor(w,subgrid_idx)
+    end do
+    call syncthreads()
+    call paper_uct_faces(uold, bold, f, constant_gravity, snbor, snbor, products, smem(1), product_offset, &
+         & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, slope_mag, induction, .false.)
+  end subroutine uct_face_kernel
+
+  attributes(global) subroutine uct_ghost_face_kernel(grid, uold, bold, f, nbor, products, &
+       & ghost_list, slot, gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, slope_mag, &
+       & induction, constant_gravity)
+    type(oct), device :: grid(*)
+    integer, device :: nbor(1:subgridsize,*), slot(*), ghost_list(*)
+    real(dp), device :: uold(1:twotondim,1:nvar,*), bold(1:twotondim,1:6,*)
+    real(dp), device :: f(1:twotondim,1:ndim,*), constant_gravity(3), gamma_rad(1:nener+1)
+    real(dp), device :: products(1:twotondim,1:3*uct_product_fields,*)
+    real(dp), value :: gamma, smallr, smallc2, dt, dx, smax_cap
+    integer, value :: slope, slope_mag
+    logical, value :: induction
+    type(paper_mhd_storage_t), shared :: smem(*)
+    integer, shared :: snbor(subgridsize), pnbor(subgridsize)
+
+    call uct_load_nbor(nbor, slot, ghost_list(blockIdx%x), snbor, pnbor, threadIdx%x-1)
+    call syncthreads()
+    call paper_uct_faces(uold, bold, f, constant_gravity, snbor, pnbor, products, smem(1), 0, &
+         & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, slope_mag, induction, .true.)
+  end subroutine uct_ghost_face_kernel
+
+#else
 
   ! Solve and store the owned faces of the chunk and its real halo subgrids.
   attributes(global) UCT_FACE_LB subroutine uct_face_kernel(grid, uold, bold, f, nbor, products, &
@@ -9265,6 +9513,8 @@ contains
     end associate
   end subroutine uct_ghost_face_kernel
 
+#endif
+
   ! Edge EMFs and the conservative update from the face products, when levelmin = levelmax.
   attributes(global) UCT_UPDATE_LB subroutine uct_update_kernel(unew, bnew, nbor, products, &
        & slot, dt, dx, slope_mag, etamag)
@@ -9281,7 +9531,11 @@ contains
 
     block_idx = blockIdx%x - 1
     thread_idx = threadIdx%x - 1
-    call uct_load_nbor(nbor, slot, uct_chunk%first+block_idx, snbor, pnbor, thread_idx)
+    call uct_load_nbor(nbor, slot, uct_chunk%first+block_idx, snbor, pnbor, thread_idx &
+#ifdef PAPER_UCT_TILED_UPDATE
+         & , blockIdx%y-1 &
+#endif
+         & )
     call syncthreads()
 
     associate(left_interfaces_x => smem(1)%left_interfaces_x, &
@@ -9323,22 +9577,33 @@ contains
     integer, intent(in), value :: slope_mag
     type(uct_update_smem_t), shared :: smem(*)
     integer(kind=4), shared :: snbor(subgridsize), pnbor(subgridsize)
-    logical(kind=1), shared :: refined(1:2*nsubgrid+2, 1:2*nsubgrid+2, 1:2*nsubgrid+2)
+    logical(kind=1), shared :: refined(1:2*CT_NSUBGRID+2, 1:2*CT_NSUBGRID+2, 1:2*CT_NSUBGRID+2)
     integer :: block_idx, thread_idx, w, i, j, k, oct_idx, coarse
     real(kind=dp) :: dtdx
 
     block_idx = blockIdx%x - 1
     thread_idx = threadIdx%x - 1
     dtdx = dt/dx
-    call uct_load_nbor(nbor, slot, uct_chunk%first+block_idx, snbor, pnbor, thread_idx)
+    call uct_load_nbor(nbor, slot, uct_chunk%first+block_idx, snbor, pnbor, thread_idx &
+#ifdef PAPER_UCT_TILED_UPDATE
+         & , blockIdx%y-1 &
+#endif
+         & )
     coarse = 0
+#ifdef PAPER_UCT_TILED_UPDATE
+    do w = thread_idx, (CT_NSUBGRID+2)**3 - 1, blockDim%x
+       call index_1Dto3D(w, CT_NSUBGRID+2, CT_NSUBGRID+2, i, j, k)
+       if (snbor(1+i+nsubgridp2*j+nsubgridp2sq*k) > ngridmax) coarse = 1
+    end do
+#else
     do w = thread_idx, subgridsize - 1, blockDim%x
        if (snbor(w+1) > ngridmax) coarse = 1
     end do
+#endif
     coarse = syncthreads_or(coarse)
     if (ilevel < levelmax) then
-       do w = thread_idx, (2*nsubgrid+2)**3 - 1, blockDim%x
-          call index_1Dto3D(w, 2*nsubgrid+2, 2*nsubgrid+2, i, j, k)
+       do w = thread_idx, (2*CT_NSUBGRID+2)**3 - 1, blockDim%x
+          call index_1Dto3D(w, 2*CT_NSUBGRID+2, 2*CT_NSUBGRID+2, i, j, k)
           i = i + 1; j = j + 1; k = k + 1
           oct_idx = snbor(1 + i/2 + nsubgridp2*(j/2) + nsubgridp2sq*(k/2))
           refined(i,j,k) = grid(oct_idx)%refined(1 + mod(i,2) + 2*mod(j,2) + 4*mod(k,2))
@@ -9379,8 +9644,7 @@ contains
   end subroutine uct_update_amr_kernel
 
 #endif
-#endif
-#ifdef MHD
+#if defined(MHD) && !defined(PAPER)
   ! One substep or stage of the non-ideal MHD update. As in the Godunov step, the energy fluxes
   ! use the EMF before the edges of refined cells are zeroed. With cf, coarse_b exchanges the
   ! EMF of this stage between levels with weight bweight=1, while the energy keeps the stage weight.

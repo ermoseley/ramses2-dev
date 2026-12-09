@@ -1,0 +1,540 @@
+  ! Cell coordinates include the same two-cell padding as the ROCK subgrid.
+  attributes(device) subroutine paper_mhd_cell(nbor, i, j, k, oct_idx, cell_idx)
+    integer, intent(in) :: nbor(subgridsize)
+    integer, value :: i, j, k
+    integer, intent(out) :: oct_idx, cell_idx
+
+    oct_idx = nbor(1+i/2+nsubgridp2*(j/2)+nsubgridp2sq*(k/2))
+    cell_idx = 1+mod(i,2)+2*mod(j,2)+4*mod(k,2)
+  end subroutine paper_mhd_cell
+
+  attributes(device) subroutine paper_mhd_load_plane(uold, bold, f, constant_gravity, nbor, smem, &
+       & xoff, yoff, k, gamma, smallr, smallc2, dt)
+    real(dp), device :: uold(twotondim,nvar,*), bold(twotondim,6,*), f(twotondim,ndim,*), constant_gravity(3)
+    integer, intent(in) :: nbor(subgridsize)
+    type(paper_mhd_storage_t), intent(inout) :: smem
+    integer, value :: xoff, yoff, k
+    real(dp), value :: gamma, smallr, smallc2, dt
+    integer :: lane, i, j, x, y, slot, oct_idx, cell_idx, nb_oct, nb_cell
+    real(dp) :: b(6)
+    type(conserved_t) :: cons
+    type(primitive_t) :: q
+
+    lane = threadIdx%x-1
+    if (lane >= paper_mhd_pitch**2) return
+    call index_1Dto2D(lane, paper_mhd_pitch, i, j)
+    x = xoff+i
+    y = yoff+j
+    slot = mod(k,3)
+
+    call paper_mhd_cell(nbor, x, y, k, oct_idx, cell_idx)
+    b = bold(cell_idx,:,oct_idx)
+    cons%density = uold(cell_idx,1,oct_idx)
+    cons%momentum_x = uold(cell_idx,2,oct_idx)
+    cons%momentum_y = uold(cell_idx,3,oct_idx)
+    cons%momentum_z = uold(cell_idx,4,oct_idx)
+    cons%energy = uold(cell_idx,5,oct_idx)
+    ! Pressure uses the cell's own two face values, as in subgrid_conserved_2_primitive.
+    cons%Bx = 0.5_dp*(b(1)+b(4))
+    cons%By = 0.5_dp*(b(2)+b(5))
+    cons%Bz = 0.5_dp*(b(3)+b(6))
+    q = conserved_2_primitive(cons, gamma, smallr, smallc2)
+#ifdef GRAV
+    q%velocity_x = q%velocity_x + f(cell_idx,1,oct_idx)*0.5_dp*dt
+    q%velocity_y = q%velocity_y + f(cell_idx,2,oct_idx)*0.5_dp*dt
+    q%velocity_z = q%velocity_z + f(cell_idx,3,oct_idx)*0.5_dp*dt
+#else
+    q%velocity_x = q%velocity_x + constant_gravity(1)*0.5_dp*dt
+    q%velocity_y = q%velocity_y + constant_gravity(2)*0.5_dp*dt
+    q%velocity_z = q%velocity_z + constant_gravity(3)*0.5_dp*dt
+#endif
+    smem%input(i,j,1,slot) = q%density
+    smem%input(i,j,2,slot) = q%velocity_x
+    smem%input(i,j,3,slot) = q%velocity_y
+    smem%input(i,j,4,slot) = q%velocity_z
+    smem%input(i,j,5,slot) = q%pressure
+    if (i > 0) then
+       call paper_mhd_cell(nbor, x-1, y, k, nb_oct, nb_cell)
+       smem%input(i,j,6,slot) = 0.5_dp*(b(1)+bold(nb_cell,4,nb_oct))
+    endif
+    if (j > 0) then
+       call paper_mhd_cell(nbor, x, y-1, k, nb_oct, nb_cell)
+       smem%input(i,j,7,slot) = 0.5_dp*(b(2)+bold(nb_cell,5,nb_oct))
+    endif
+    if (k > 0) then
+       call paper_mhd_cell(nbor, x, y, k-1, nb_oct, nb_cell)
+       smem%input(i,j,8,slot) = 0.5_dp*(b(3)+bold(nb_cell,6,nb_oct))
+    endif
+  end subroutine paper_mhd_load_plane
+
+  ! The original edge electric fields and the continuous low faces supply the half-step curl.
+  attributes(device) function paper_mhd_edge(input, i, j, k, km, axis) result(e)
+    real(dp), intent(in) :: input(0:paper_mhd_pitch-1,0:paper_mhd_pitch-1,8,0:2)
+    integer, value :: i, j, k, km, axis
+    real(dp) :: e, u, v, a, b
+
+    select case (axis)
+    case (1)
+       u = 0.25_dp*(input(i,j-1,3,km)+input(i,j-1,3,k)+input(i,j,3,km)+input(i,j,3,k))
+       v = 0.25_dp*(input(i,j-1,4,km)+input(i,j-1,4,k)+input(i,j,4,km)+input(i,j,4,k))
+       a = 0.5_dp*(input(i,j,7,km)+input(i,j,7,k))
+       b = 0.5_dp*(input(i,j-1,8,k)+input(i,j,8,k))
+    case (2)
+       u = 0.25_dp*(input(i-1,j,2,km)+input(i-1,j,2,k)+input(i,j,2,km)+input(i,j,2,k))
+       v = 0.25_dp*(input(i-1,j,4,km)+input(i-1,j,4,k)+input(i,j,4,km)+input(i,j,4,k))
+       a = 0.5_dp*(input(i,j,6,km)+input(i,j,6,k))
+       b = 0.5_dp*(input(i-1,j,8,k)+input(i,j,8,k))
+    case (3)
+       u = 0.25_dp*(input(i-1,j-1,2,k)+input(i-1,j,2,k)+input(i,j-1,2,k)+input(i,j,2,k))
+       v = 0.25_dp*(input(i-1,j-1,3,k)+input(i-1,j,3,k)+input(i,j-1,3,k)+input(i,j,3,k))
+       a = 0.5_dp*(input(i,j-1,6,k)+input(i,j,6,k))
+       b = 0.5_dp*(input(i-1,j,7,k)+input(i,j,7,k))
+    end select
+    if (axis == 2) then
+       e = v*a-u*b
+    else
+       e = u*b-v*a
+    endif
+  end function paper_mhd_edge
+
+  attributes(device) subroutine paper_mhd_trace_plane(smem, k, gamma, dtdx, slope, slope_mag, induction)
+    type(paper_mhd_storage_t), intent(inout) :: smem
+    integer, value :: k, slope, slope_mag
+    real(dp), value :: gamma, dtdx
+    logical, value :: induction
+    integer :: lane, i, j
+    type(paper_mhd_state_t) :: s
+
+    lane = threadIdx%x-1
+    if (lane >= (paper_mhd_tile+2)**2) return
+    call index_1Dto2D(lane, paper_mhd_tile+2, i, j)
+    i = i+1
+    j = j+1
+    call paper_mhd_predict(smem%input, i, j, mod(k-1,3), mod(k,3), mod(k+1,3), &
+         & gamma, dtdx, slope, slope_mag, induction, s)
+    smem%state(i,j,mod(k,2)) = s
+  end subroutine paper_mhd_trace_plane
+
+  attributes(device) subroutine paper_mhd_predict(input, i, j, km, k, kp, gamma, dtdx, slope, slope_mag, induction, s)
+    real(dp), intent(in) :: input(0:paper_mhd_pitch-1,0:paper_mhd_pitch-1,8,0:2)
+    integer, value :: i, j, km, k, kp, slope, slope_mag
+    real(dp), value :: gamma, dtdx
+    logical, value :: induction
+    type(paper_mhd_state_t), intent(out) :: s
+    integer :: axis, iv, lo, hi
+    real(dp) :: qm(5,3), qp(5,3), bm(2,3,3), bp(2,3,3), bcc(3), src(5), curl(2,3)
+    real(dp) :: ex(2,2), ey(2,2), ez(2,2), r, u, v, w, p, a, b, c, rinv, divv
+
+    qm(:,1) = input(i-1,j,1:5,k); qp(:,1) = input(i+1,j,1:5,k)
+    qm(:,2) = input(i,j-1,1:5,k); qp(:,2) = input(i,j+1,1:5,k)
+    qm(:,3) = input(i,j,1:5,km); qp(:,3) = input(i,j,1:5,kp)
+    s%q = input(i,j,1:5,k)
+    r = s%q(1); u = s%q(2); v = s%q(3); w = s%q(4); p = s%q(5)
+    s%q0 = [r,p]
+    rinv = 1.0_dp/r
+    do axis = 1, 3
+       do iv = 1, 5
+          s%dq(iv,axis) = 0.5_dp*slope_moncen(qm(iv,axis),s%q(iv),qp(iv,axis),slope)
+       end do
+       iv = axis+1
+       s%dq(iv,axis) = 0.5_dp*slope_velocity(qm(iv,axis),s%q(iv),qp(iv,axis),qm(1,axis)*rinv,qp(1,axis)*rinv,slope)
+    end do
+
+    s%b(:,1) = [input(i,j,6,k),input(i+1,j,6,k)]
+    s%b(:,2) = [input(i,j,7,k),input(i,j+1,7,k)]
+    s%b(:,3) = [input(i,j,8,k),input(i,j,8,kp)]
+    bm(:,1,2) = [input(i,j-1,6,k),input(i+1,j-1,6,k)]
+    bp(:,1,2) = [input(i,j+1,6,k),input(i+1,j+1,6,k)]
+    bm(:,1,3) = [input(i,j,6,km),input(i+1,j,6,km)]
+    bp(:,1,3) = [input(i,j,6,kp),input(i+1,j,6,kp)]
+    bm(:,2,1) = [input(i-1,j,7,k),input(i-1,j+1,7,k)]
+    bp(:,2,1) = [input(i+1,j,7,k),input(i+1,j+1,7,k)]
+    bm(:,2,3) = [input(i,j,7,km),input(i,j+1,7,km)]
+    bp(:,2,3) = [input(i,j,7,kp),input(i,j+1,7,kp)]
+    bm(:,3,1) = [input(i-1,j,8,k),input(i-1,j,8,kp)]
+    bp(:,3,1) = [input(i+1,j,8,k),input(i+1,j,8,kp)]
+    bm(:,3,2) = [input(i,j-1,8,k),input(i,j-1,8,kp)]
+    bp(:,3,2) = [input(i,j+1,8,k),input(i,j+1,8,kp)]
+
+    do axis = 1, 3
+       bcc(axis) = 0.5_dp*(s%b(1,axis)+s%b(2,axis))
+       s%dqmag(axis,axis) = 0.0_dp
+       lo = paper_mhd_next(axis)
+       hi = paper_mhd_prev(axis)
+       s%dqmag(axis,lo) = 0.5_dp*slope_moncen(0.5_dp*(bm(1,axis,lo)+bm(2,axis,lo)), &
+            & bcc(axis), 0.5_dp*(bp(1,axis,lo)+bp(2,axis,lo)), slope)
+       s%dqmag(axis,hi) = 0.5_dp*slope_moncen(0.5_dp*(bm(1,axis,hi)+bm(2,axis,hi)), &
+            & bcc(axis), 0.5_dp*(bp(1,axis,hi)+bp(2,axis,hi)), slope)
+       do iv = 1, 2
+          s%db(iv,1,axis) = 0.5_dp*face_b_tvd_slope(bm(iv,axis,lo), s%b(iv,axis), bp(iv,axis,lo), slope_mag)
+          s%db(iv,2,axis) = 0.5_dp*face_b_tvd_slope(bm(iv,axis,hi), s%b(iv,axis), bp(iv,axis,hi), slope_mag)
+       end do
+    end do
+
+    ex(1,1) = paper_mhd_edge(input,i,j  ,k, km,1); ex(1,2) = paper_mhd_edge(input,i,j  ,kp,k,1)
+    ex(2,1) = paper_mhd_edge(input,i,j+1,k, km,1); ex(2,2) = paper_mhd_edge(input,i,j+1,kp,k,1)
+    ey(1,1) = paper_mhd_edge(input,i  ,j,k, km,2); ey(1,2) = paper_mhd_edge(input,i  ,j,kp,k,2)
+    ey(2,1) = paper_mhd_edge(input,i+1,j,k, km,2); ey(2,2) = paper_mhd_edge(input,i+1,j,kp,k,2)
+    ez(1,1) = paper_mhd_edge(input,i  ,j  ,k,km,3); ez(1,2) = paper_mhd_edge(input,i  ,j+1,k,km,3)
+    ez(2,1) = paper_mhd_edge(input,i+1,j  ,k,km,3); ez(2,2) = paper_mhd_edge(input,i+1,j+1,k,km,3)
+
+    curl(:,1) = +(ez(:,2)-ez(:,1))-(ey(:,2)-ey(:,1))
+    curl(:,2) = -(ez(2,:)-ez(1,:))+(ex(:,2)-ex(:,1))
+    curl(:,3) = +(ey(2,:)-ey(1,:))-(ex(2,:)-ex(1,:))
+    s%b = s%b + curl*dtdx*0.5_dp
+
+    ! The ROCK trace uses old cell-centred B in the Lorentz sources and advances gas and face B separately.
+    a = bcc(1); b = bcc(2); c = bcc(3)
+    divv = s%dq(2,1)+s%dq(3,2)+s%dq(4,3)
+    src(1) = -u*s%dq(1,1)-v*s%dq(1,2)-w*s%dq(1,3)-divv*r
+    src(2) = -u*s%dq(2,1)-v*s%dq(2,2)-w*s%dq(2,3)-s%dq(5,1)*rinv
+    src(3) = -u*s%dq(3,1)-v*s%dq(3,2)-w*s%dq(3,3)-s%dq(5,2)*rinv
+    src(4) = -u*s%dq(4,1)-v*s%dq(4,2)-w*s%dq(4,3)-s%dq(5,3)*rinv
+    src(5) = -u*s%dq(5,1)-v*s%dq(5,2)-w*s%dq(5,3)-divv*gamma*p
+    src(2) = src(2) + ((-(b*s%dqmag(2,1)+c*s%dqmag(3,1))) + (b*s%dqmag(1,2)) + (c*s%dqmag(1,3)))*rinv
+    src(3) = src(3) + ((a*s%dqmag(2,1)) + (-(a*s%dqmag(1,2)+c*s%dqmag(3,2))) + (c*s%dqmag(2,3)))*rinv
+    src(4) = src(4) + ((a*s%dqmag(3,1)) + (b*s%dqmag(3,2)) + (-(a*s%dqmag(1,3)+b*s%dqmag(2,3))))*rinv
+    if (induction) src(2:4) = 0.0_dp
+    s%q = s%q + dtdx*src
+  end subroutine paper_mhd_predict
+
+  attributes(device) function paper_mhd_face_state(s, orientation, side, smallr, smallp) result(q)
+    type(paper_mhd_state_t), intent(in) :: s
+    integer, value :: orientation, side
+    real(dp), value :: smallr, smallp
+    type(primitive_t) :: q
+    real(dp) :: gas(5), b(3)
+    integer :: axis
+
+    axis = orientation+1
+    if (side == 1) then
+       gas = s%q+s%dq(:,axis)
+       b = 0.5_dp*(s%b(1,:)+s%b(2,:))+s%dqmag(:,axis)
+       b(axis) = s%b(2,axis)
+    else
+       gas = s%q-s%dq(:,axis)
+       b = 0.5_dp*(s%b(1,:)+s%b(2,:))-s%dqmag(:,axis)
+       b(axis) = s%b(1,axis)
+    endif
+    if (gas(1) < smallr) gas(1) = s%q0(1)
+    if (gas(5) < smallp) gas(5) = s%q0(2)
+    q%density = gas(1); q%pressure = gas(5)
+    q%velocity_x = gas(2); q%velocity_y = gas(3); q%velocity_z = gas(4)
+    q%Bx = b(1); q%By = b(2); q%Bz = b(3)
+  end function paper_mhd_face_state
+
+  attributes(device) function paper_mhd_flux(sl, sr, orientation, gamma, gamma_rad, smallr, smallc2, smax_cap, &
+       & riemann, switch_llf_dmin, switch_llf_pmin) result(flux)
+    type(paper_mhd_state_t), intent(in) :: sl, sr
+    integer, value :: orientation, riemann
+    real(dp), value :: gamma, smallr, smallc2, smax_cap, switch_llf_dmin, switch_llf_pmin
+    real(dp), device :: gamma_rad(1:nener+1)
+    real(dp) :: flux(5), smallp
+    type(primitive_t) :: ql, qr, left, right
+    type(conserved_t) :: f, rotated
+    integer :: solver
+
+    smallp = smallr*smallc2
+    ql = paper_mhd_face_state(sl,orientation,1,smallr,smallp)
+    qr = paper_mhd_face_state(sr,orientation,-1,smallr,smallp)
+    left = uct_rotate_face(ql,orientation)
+    right = uct_rotate_face(qr,orientation)
+    solver = riemann
+    if (solver == solver_hlld) then
+       if (switch_llf_dmin > 0.0_dp .and. min(left%density,right%density) < switch_llf_dmin) solver = solver_llf
+       if (switch_llf_pmin > 0.0_dp .and. min(left%pressure,right%pressure) < switch_llf_pmin) solver = solver_llf
+    endif
+    f = riemann_fluxes(left,right,gamma,gamma_rad,smallr,smallc2,smax_cap,solver)
+    rotated = uct_unrotate_flux(f,orientation)
+    flux = [rotated%density,rotated%momentum_x,rotated%momentum_y,rotated%momentum_z,rotated%energy]
+  end function paper_mhd_flux
+
+  ! Corner state in the edge Riemann frame, ordered as (next axis, previous axis, edge axis).
+  attributes(device) function paper_mhd_corner(s, axis, side_a, side_b, smallr, smallp) result(q)
+    type(paper_mhd_state_t), intent(in) :: s
+    integer, value :: axis, side_a, side_b
+    real(dp), value :: smallr, smallp
+    type(primitive_t) :: q
+    integer :: a, b, fa, fb
+    real(dp) :: gas(5), sa, sb
+
+    a = paper_mhd_next(axis)
+    b = paper_mhd_prev(axis)
+    fa = (side_a+3)/2
+    fb = (side_b+3)/2
+    sa = real(side_a,dp)
+    sb = real(side_b,dp)
+    gas = s%q + (sa*s%dq(:,a)+sb*s%dq(:,b))
+    q%density = gas(1); q%pressure = gas(5)
+    if (q%density < smallr) q%density = s%q(1)
+    if (q%pressure < smallp) q%pressure = s%q(5)
+    q%velocity_x = gas(a+1); q%velocity_y = gas(b+1); q%velocity_z = 0.0_dp
+    q%Bx = s%b(fa,a) + sb*s%db(fa,1,a)
+    q%By = s%b(fb,b) + sa*s%db(fb,2,b)
+    q%Bz = 0.5_dp*(s%b(1,axis)+s%b(2,axis)) + (sa*s%dqmag(axis,a)+sb*s%dqmag(axis,b))
+  end function paper_mhd_corner
+
+  attributes(device) function paper_mhd_emf(sll, slr, srl, srr, axis, gamma, gamma_rad, smallr, smallc, smallp, smax_cap, &
+       & switch_llf_dmin, switch_llf_pmin, riemann2d) result(e)
+    type(paper_mhd_state_t), intent(in) :: sll, slr, srl, srr
+    integer, value :: axis, riemann2d
+    real(dp), value :: gamma, smallr, smallc, smallp, smax_cap, switch_llf_dmin, switch_llf_pmin
+    real(dp), device :: gamma_rad(1:nener+1)
+    real(dp) :: e
+    type(primitive_t) :: qll, qlr, qrl, qrr
+
+    qll = paper_mhd_corner(sll,axis, 1, 1,smallr,smallp)
+    qlr = paper_mhd_corner(slr,axis, 1,-1,smallr,smallp)
+    qrl = paper_mhd_corner(srl,axis,-1, 1,smallr,smallp)
+    qrr = paper_mhd_corner(srr,axis,-1,-1,smallr,smallp)
+    e = emf_solve(qll,qlr,qrl,qrr,gamma,gamma_rad,smallr,smallc,smax_cap,switch_llf_dmin,switch_llf_pmin,riemann2d)
+  end function paper_mhd_emf
+
+  attributes(device) subroutine paper_mhd_coarse_flux(grid, unew, father, nbor, i, j, k, ngridmax, flux, scale)
+    type(oct), device :: grid(*)
+    real(dp), device :: unew(twotondim,nvar,*)
+    integer, device :: father(*)
+    integer, intent(in) :: nbor(subgridsize)
+    integer, value :: i, j, k, ngridmax
+    real(dp), intent(in) :: flux(5)
+    real(dp), value :: scale
+    integer :: ghost, oct_idx, cell_idx, iv, info
+
+    call paper_mhd_cell(nbor,i,j,k,ghost,cell_idx)
+    if (.not. is_interpolated(ghost,ngridmax)) return
+    oct_idx = father(ghost)
+    cell_idx = parent_cell_idx(grid(ghost)%ckey,grid(oct_idx)%ckey)
+    do iv = 1, 5
+       info = atomicadd(unew(cell_idx,iv,oct_idx),flux(iv)*scale)
+    end do
+  end subroutine paper_mhd_coarse_flux
+
+  ! Coarse constrained-transport correction for a pair of fine edges.
+  ! Each incident fine oct in this tile contributes as in coarse_emf_update.
+  attributes(device) subroutine paper_mhd_coarse_edge(grid, bnew, father, nbor, i, j, k, axis, xoff, yoff, &
+       & ngridmax, elo, ehi, dtdx)
+    type(oct), device :: grid(*)
+    real(dp), device :: bnew(twotondim,6,*)
+    integer, device :: father(*)
+    integer, intent(in) :: nbor(subgridsize)
+    integer, value :: i, j, k, axis, xoff, yoff, ngridmax
+    real(dp), value :: elo, ehi, dtdx
+    integer :: a, b, quad, own, adj_a, adj_b, diag, off_a, off_b, slot_a, slot_b, info
+    integer :: base(3), loc(3,0:3), oct_idx(0:3), cell_idx(0:3)
+    logical :: coarse(0:3)
+    real(dp) :: weight, dflux
+
+    a = paper_mhd_next(axis)
+    b = paper_mhd_prev(axis)
+    base = [i/2,j/2,k/2]
+    do quad = 0, 3
+       loc(:,quad) = base
+       loc(a,quad) = loc(a,quad)-1+mod(quad,2)
+       loc(b,quad) = loc(b,quad)-1+quad/2
+       call get_cf_cell(nbor,grid,father,ngridmax,loc(1,quad),loc(2,quad),loc(3,quad), &
+            & coarse(quad),oct_idx(quad),cell_idx(quad))
+    end do
+    if (.not. any(coarse)) return
+
+    do own = 0, 3
+       if (loc(1,own) <= xoff/2 .or. loc(1,own) > (xoff+paper_mhd_tile)/2) cycle
+       if (loc(2,own) <= yoff/2 .or. loc(2,own) > (yoff+paper_mhd_tile)/2) cycle
+       if (loc(3,own) < 1 .or. loc(3,own) > nsubgrid) cycle
+       adj_a = ieor(own,1)
+       adj_b = ieor(own,2)
+       diag = ieor(own,3)
+       if (.not. (coarse(adj_a) .or. coarse(adj_b))) cycle
+       weight = 0.5_dp
+       if (coarse(adj_a) .and. coarse(adj_b) .and. coarse(diag)) weight = 1.0_dp
+       dflux = (elo+ehi)*0.25_dp*weight*dtdx
+       do quad = 0, 3
+          if (quad == own .or. .not. coarse(quad)) cycle
+          off_a = mod(quad,2)
+          off_b = quad/2
+          slot_a = a+3*(1-off_a)
+          slot_b = b+3*(1-off_b)
+          info = atomicadd(bnew(cell_idx(quad),slot_a,oct_idx(quad)),merge(dflux,-dflux,off_b == 0))
+          info = atomicadd(bnew(cell_idx(quad),slot_b,oct_idx(quad)),merge(dflux,-dflux,off_a == 1))
+       end do
+    end do
+  end subroutine paper_mhd_coarse_edge
+
+  attributes(global) subroutine hydro_integrator_paper_mhd_kernel(grid, uold, unew, bold, bnew, f, father, nbor, &
+       & head_idx, num_subgrids, list, listed, ngridmax, ilevel, levelmin, levelmax, &
+       & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, slope_mag, riemann, riemann2d, &
+       & switch_llf_dmin, switch_llf_pmin, induction, etamag, constant_gravity)
+    type(oct), device :: grid(*)
+    real(dp), device :: uold(twotondim,nvar,*), unew(twotondim,nvar,*)
+    real(dp), device :: bold(twotondim,6,*), bnew(twotondim,6,*)
+    real(dp), device :: f(twotondim,ndim,*), constant_gravity(3), gamma_rad(1:nener+1)
+    integer, device :: father(*), nbor(subgridsize,*), list(*)
+    integer, value :: head_idx, num_subgrids, ngridmax, ilevel, levelmin, levelmax, slope, slope_mag, riemann, riemann2d
+    real(dp), value :: gamma, smallr, smallc2, dt, dx, smax_cap, switch_llf_dmin, switch_llf_pmin, etamag
+    logical, value :: listed, induction
+    integer, parameter :: m = paper_mhd_m, t = paper_mhd_tile, nt = m/t
+    type(paper_mhd_storage_t), shared :: smem
+    integer, shared :: snbor(subgridsize)
+    logical(kind=1), shared :: refined(1:t+2,1:t+2,0:1)
+    real(dp), shared :: flux_x(5,2:t+2,2:t+1), flux_y(5,2:t+1,2:t+2)
+    real(dp), shared :: flux_z(5,2:t+1,2:t+1,0:1)
+    real(dp), shared :: emf(2:t+2,2:t+2,3,0:1)
+    integer :: lane, subgrid, w, xoff, yoff, i, j, k, slot, prev, km, kc, oct_idx, cell_idx, iv
+    real(dp) :: dtdx, smallc, smallp, update(5), e, coarse_scale, resistivity
+    logical :: trace_cell, xcell, ycell, correct_coarse
+
+    if (blockIdx%x > num_subgrids) return
+    lane = threadIdx%x-1
+    subgrid = head_idx+blockIdx%x-1
+    if (listed) subgrid = list(subgrid)
+    do w = lane+1, subgridsize, blockDim%x
+       snbor(w) = nbor(w,subgrid)
+    end do
+    xoff = mod(blockIdx%y-1,nt)*t
+    yoff = ((blockIdx%y-1)/nt)*t
+    call index_1Dto2D(lane,t+2,i,j)
+    i = i+1; j = j+1
+    trace_cell = j <= t+2
+    xcell = i >= 2 .and. i <= t+1
+    ycell = j >= 2 .and. j <= t+1
+    dtdx = dt/dx
+    smallc = sqrt(smallc2)
+    smallp = smallr*smallc2
+    coarse_scale = dtdx*0.125_dp
+    resistivity = etamag/dx
+    correct_coarse = ilevel > levelmin
+    call syncthreads()
+
+    call paper_mhd_load_plane(uold,bold,f,constant_gravity,snbor,smem,xoff,yoff,0,gamma,smallr,smallc2,dt)
+    call paper_mhd_load_plane(uold,bold,f,constant_gravity,snbor,smem,xoff,yoff,1,gamma,smallr,smallc2,dt)
+    do k = 1, m+2
+       slot = mod(k,2)
+       prev = 1-slot
+       kc = mod(k,3)
+       km = mod(k-1,3)
+       call paper_mhd_load_plane(uold,bold,f,constant_gravity,snbor,smem,xoff,yoff,k+1,gamma,smallr,smallc2,dt)
+       if (trace_cell) then
+          refined(i,j,slot) = .false.
+          if (ilevel < levelmax) then
+             call paper_mhd_cell(snbor,xoff+i,yoff+j,k,oct_idx,cell_idx)
+             refined(i,j,slot) = grid(oct_idx)%refined(cell_idx)
+          endif
+       endif
+       call syncthreads()
+       call paper_mhd_trace_plane(smem,k,gamma,dtdx,slope,slope_mag,induction)
+       call syncthreads()
+
+       if (k == 1) cycle
+       ! Flux across and transverse edge EMFs on the interface between the two traced planes.
+       if (xcell .and. ycell) then
+          flux_z(:,i,j,slot) = 0.0_dp
+          if (.not. (induction .or. refined(i,j,prev) .or. refined(i,j,slot))) &
+               & flux_z(:,i,j,slot) = paper_mhd_flux(smem%state(i,j,prev),smem%state(i,j,slot),2, &
+               & gamma,gamma_rad,smallr,smallc2,smax_cap,riemann,switch_llf_dmin,switch_llf_pmin)
+          if (correct_coarse .and. (k == 2 .or. k == m+2)) then
+             if (k == 2) then
+                call paper_mhd_coarse_flux(grid,unew,father,snbor,xoff+i,yoff+j,k-1,ngridmax,flux_z(:,i,j,slot),-coarse_scale)
+             else
+                call paper_mhd_coarse_flux(grid,unew,father,snbor,xoff+i,yoff+j,k,ngridmax,flux_z(:,i,j,slot),coarse_scale)
+             endif
+          endif
+       endif
+       if (xcell .and. j >= 2 .and. j <= t+2) then
+          e = 0.0_dp
+          if (.not. (refined(i,j-1,prev) .or. refined(i,j,prev) .or. refined(i,j-1,slot) .or. refined(i,j,slot))) then
+             e = paper_mhd_emf(smem%state(i,j-1,prev),smem%state(i,j-1,slot),smem%state(i,j,prev),smem%state(i,j,slot), &
+                  & 1,gamma,gamma_rad,smallr,smallc,smallp,smax_cap,switch_llf_dmin,switch_llf_pmin,riemann2d)
+             if (etamag > 0.0_dp) e = e-resistivity*((smem%input(i,j,8,kc)-smem%input(i,j-1,8,kc)) &
+                  & -(smem%input(i,j,7,kc)-smem%input(i,j,7,km)))
+          endif
+          emf(i,j,1,slot) = e
+       endif
+       if (ycell .and. i >= 2 .and. i <= t+2) then
+          e = 0.0_dp
+          if (.not. (refined(i-1,j,prev) .or. refined(i-1,j,slot) .or. refined(i,j,prev) .or. refined(i,j,slot))) then
+             e = paper_mhd_emf(smem%state(i-1,j,prev),smem%state(i,j,prev),smem%state(i-1,j,slot),smem%state(i,j,slot), &
+                  & 2,gamma,gamma_rad,smallr,smallc,smallp,smax_cap,switch_llf_dmin,switch_llf_pmin,riemann2d)
+             if (etamag > 0.0_dp) e = e-resistivity*((smem%input(i,j,6,kc)-smem%input(i,j,6,km)) &
+                  & -(smem%input(i,j,8,kc)-smem%input(i-1,j,8,kc)))
+          endif
+          emf(i,j,2,slot) = e
+       endif
+       call syncthreads()
+
+       if (k >= 3 .and. xcell .and. ycell) then
+          call paper_mhd_cell(snbor,xoff+i,yoff+j,k-1,oct_idx,cell_idx)
+          update = (flux_x(:,i,j)-flux_x(:,i+1,j))*dtdx
+          update = (flux_y(:,i,j)-flux_y(:,i,j+1))*dtdx + update
+          update = (flux_z(:,i,j,prev)-flux_z(:,i,j,slot))*dtdx + update
+          do iv = 1, 5
+             unew(cell_idx,iv,oct_idx) = unew(cell_idx,iv,oct_idx)+update(iv)
+          end do
+
+          ! The two adjacent transverse EMF planes and the old z-edge plane close the CT curl.
+          e = ((emf(i,j,2,prev)-emf(i,j,2,slot))-(emf(i,j,3,prev)-emf(i,j+1,3,prev)))*dtdx
+          bnew(cell_idx,1,oct_idx) = bnew(cell_idx,1,oct_idx)+e
+          e = ((emf(i+1,j,2,prev)-emf(i+1,j,2,slot))-(emf(i+1,j,3,prev)-emf(i+1,j+1,3,prev)))*dtdx
+          bnew(cell_idx,4,oct_idx) = bnew(cell_idx,4,oct_idx)+e
+          e = ((emf(i,j,3,prev)-emf(i+1,j,3,prev))-(emf(i,j,1,prev)-emf(i,j,1,slot)))*dtdx
+          bnew(cell_idx,2,oct_idx) = bnew(cell_idx,2,oct_idx)+e
+          e = ((emf(i,j+1,3,prev)-emf(i+1,j+1,3,prev))-(emf(i,j+1,1,prev)-emf(i,j+1,1,slot)))*dtdx
+          bnew(cell_idx,5,oct_idx) = bnew(cell_idx,5,oct_idx)+e
+          e = ((emf(i,j,1,prev)-emf(i,j+1,1,prev))-(emf(i,j,2,prev)-emf(i+1,j,2,prev)))*dtdx
+          bnew(cell_idx,3,oct_idx) = bnew(cell_idx,3,oct_idx)+e
+          e = ((emf(i,j,1,slot)-emf(i,j+1,1,slot))-(emf(i,j,2,slot)-emf(i+1,j,2,slot)))*dtdx
+          bnew(cell_idx,6,oct_idx) = bnew(cell_idx,6,oct_idx)+e
+       endif
+       if (correct_coarse .and. mod(k,2) == 0 .and. mod(i,2) == 0 .and. mod(j,2) == 0) then
+          if (xcell .and. j >= 2 .and. j <= t+2) &
+               & call paper_mhd_coarse_edge(grid,bnew,father,snbor,xoff+i,yoff+j,k,1,xoff,yoff, &
+               & ngridmax,emf(i,j,1,slot),emf(i+1,j,1,slot),dtdx)
+          if (ycell .and. i >= 2 .and. i <= t+2) &
+               & call paper_mhd_coarse_edge(grid,bnew,father,snbor,xoff+i,yoff+j,k,2,xoff,yoff, &
+               & ngridmax,emf(i,j,2,slot),emf(i,j+1,2,slot),dtdx)
+       endif
+       call syncthreads()
+
+       if (k <= m+1) then
+          ! Fluxes within and z-directed edge EMFs of the current traced plane.
+          if (ycell .and. i >= 2 .and. i <= t+2) then
+             flux_x(:,i,j) = 0.0_dp
+             if (.not. (induction .or. refined(i-1,j,slot) .or. refined(i,j,slot))) &
+                  & flux_x(:,i,j) = paper_mhd_flux(smem%state(i-1,j,slot),smem%state(i,j,slot),0, &
+                  & gamma,gamma_rad,smallr,smallc2,smax_cap,riemann,switch_llf_dmin,switch_llf_pmin)
+             if (correct_coarse) then
+                if (xoff+i == 2) then
+                   call paper_mhd_coarse_flux(grid,unew,father,snbor,xoff+i-1,yoff+j,k,ngridmax,flux_x(:,i,j),-coarse_scale)
+                else if (xoff+i == m+2) then
+                   call paper_mhd_coarse_flux(grid,unew,father,snbor,xoff+i,yoff+j,k,ngridmax,flux_x(:,i,j),coarse_scale)
+                endif
+             endif
+          endif
+          if (xcell .and. j >= 2 .and. j <= t+2) then
+             flux_y(:,i,j) = 0.0_dp
+             if (.not. (induction .or. refined(i,j-1,slot) .or. refined(i,j,slot))) &
+                  & flux_y(:,i,j) = paper_mhd_flux(smem%state(i,j-1,slot),smem%state(i,j,slot),1, &
+                  & gamma,gamma_rad,smallr,smallc2,smax_cap,riemann,switch_llf_dmin,switch_llf_pmin)
+             if (correct_coarse) then
+                if (yoff+j == 2) then
+                   call paper_mhd_coarse_flux(grid,unew,father,snbor,xoff+i,yoff+j-1,k,ngridmax,flux_y(:,i,j),-coarse_scale)
+                else if (yoff+j == m+2) then
+                   call paper_mhd_coarse_flux(grid,unew,father,snbor,xoff+i,yoff+j,k,ngridmax,flux_y(:,i,j),coarse_scale)
+                endif
+             endif
+          endif
+          if (i >= 2 .and. j >= 2 .and. j <= t+2) then
+             e = 0.0_dp
+             if (.not. (refined(i-1,j-1,slot) .or. refined(i-1,j,slot) .or. refined(i,j-1,slot) .or. refined(i,j,slot))) then
+                e = paper_mhd_emf(smem%state(i-1,j-1,slot),smem%state(i-1,j,slot),smem%state(i,j-1,slot),smem%state(i,j,slot), &
+                     & 3,gamma,gamma_rad,smallr,smallc,smallp,smax_cap,switch_llf_dmin,switch_llf_pmin,riemann2d)
+                if (etamag > 0.0_dp) e = e-resistivity*((smem%input(i,j,7,kc)-smem%input(i-1,j,7,kc)) &
+                     & -(smem%input(i,j,6,kc)-smem%input(i,j-1,6,kc)))
+             endif
+             emf(i,j,3,slot) = e
+             if (correct_coarse .and. mod(k,2) == 1 .and. mod(i,2) == 0 .and. mod(j,2) == 0) &
+                  & call paper_mhd_coarse_edge(grid,bnew,father,snbor,xoff+i,yoff+j,k-1,3,xoff,yoff, &
+                  & ngridmax,emf(i,j,3,prev),e,dtdx)
+          endif
+       endif
+       call syncthreads()
+    end do
+  end subroutine hydro_integrator_paper_mhd_kernel

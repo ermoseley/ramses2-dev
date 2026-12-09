@@ -1558,10 +1558,35 @@ subroutine m_read_params(pst)
      nml_ok=.false.
   endif
 #ifdef PAPER
+#ifdef MHD
+  if(hydro)then
+     if(riemann/='hlld'.and.riemann/='uct-hlld')then
+        write(*,*)'Error: PAPER MHD requires riemann=hlld or uct-hlld'
+        nml_ok=.false.
+     endif
+     if(riemann=='hlld'.and.riemann2d/='none'.and.riemann2d/='hlld')then
+        write(*,*)'Error: PAPER MHD with riemann=hlld requires riemann2d=hlld'
+        nml_ok=.false.
+     endif
+     if(etamag/=0.0d0.or.eta_ohm/=0.0d0.or.eta_ad/=0.0d0.or.difmag/=0.0d0.or.nimhd_solver/='unsplit')then
+        write(*,*)'Error: PAPER MHD supports ideal MHD only'
+        nml_ok=.false.
+     endif
+     if(induction)then
+        write(*,*)'Error: induction=.true. is not supported with PAPER MHD'
+        nml_ok=.false.
+     endif
+     if(geom/=1)then
+        write(*,*)'Error: PAPER MHD requires Cartesian geometry'
+        nml_ok=.false.
+     endif
+  endif
+#else
   if(riemann(1:4)=='uct-')then
      write(*,*)'Error: riemann=',trim(riemann),' is not supported with PAPER'
      nml_ok=.false.
   endif
+#endif
 #endif
   ! The GPU core finder writes no clump catalogue and keeps no core peak ids
   if(s%r%core_form.and.(output_peak_grid.or.output_peak_part.or.output_peak_star.or. &

@@ -43,9 +43,11 @@ module gpu_runner
   !> Arrays to hold face-centred B (MHD) on the device
   real(kind=dp), device, allocatable, dimension(:,:,:) :: bold, bnew
 
+#if defined(MHD) && !defined(PAPER)
   !> Scratch arrays for the split non-ideal MHD substeps
   real(kind=dp), device, allocatable, dimension(:,:,:) :: b_roll2, b_my0, b_y0, b_cf, eta_nimhd
   real(kind=dp), device, allocatable, dimension(:,:) :: e_acc, e_acc0
+#endif
 
 #ifdef DO_RT
   !> Arrays to hold the RT photon variables on the device
@@ -107,7 +109,7 @@ module gpu_runner
   real(kind=dp), device, dimension(1:ncrgrp) :: d_fecr, d_e_sn_crs
 #endif
 
-#if defined(MHD) && !defined(PAPER)
+#ifdef MHD
   !> Fixed-capacity UCT face products, including the current chunk's halo
   real(kind=dp), device, allocatable, dimension(:,:,:) :: uct_products
   !> Subgrids of an AMR level with a ghost oct in their stencil
@@ -564,7 +566,7 @@ contains
 #endif
   end subroutine gpu_update_copies
 
-#if defined(MHD) && !defined(PAPER)
+#ifdef MHD
   logical function uses_uct(riemann)
     use hydro_parameters, only: solver_uct_hlld, solver_uct_llf, solver_uct_hll
     integer, intent(in) :: riemann
@@ -950,10 +952,14 @@ contains
     use nvtx
     use mdl_module, only: mdl_abort
 #ifdef PAPER
+#ifdef MHD
+    use hydro_device, only: hydro_integrator_paper_mhd_kernel, paper_mhd_threads, paper_mhd_tiles, paper_mhd_storage_t
+#else
     use hydro_device, only: hydro_integrator_paper_kernel, paper_tiles, paper_threads
 #if NSUBGRID >= 4
     use hydro_device, only: hydro_integrator_paper_warp_kernel, hydro_integrator_paper_uniform_kernel, &
          & paper_warp_threads, paper_warp_tiles
+#endif
 #endif
 #else
     use hydro_device, only: hydro_integrator_kernel, hydro_threads
@@ -962,20 +968,22 @@ contains
 #endif
 #endif
 #ifdef MHD
-    use hydro_device, only: mhd_smem_t
-#ifndef PAPER
     use hydro_device, only: uct_face_kernel, uct_update_kernel, uct_update_amr_kernel, &
-         & uct_ghost_list_kernel, uct_ghost_face_kernel, uct_ghost_bn_kernel, uct_face_threads, uct_ghost_face_threads, &
-         & uct_update_threads, uct_update_amr_threads, uct_ghost_smem_t, uct_face_smem_t, uct_update_smem_t, &
-         & uct_product_fields
+         & uct_ghost_list_kernel, uct_ghost_face_kernel, uct_ghost_bn_kernel, &
+         & uct_update_threads, uct_update_amr_threads, uct_update_smem_t, uct_update_tiles, uct_product_fields
+#ifndef PAPER
+    use hydro_device, only: uct_face_threads, uct_ghost_face_threads, uct_ghost_smem_t, uct_face_smem_t
+#endif
     use hydro_device, only: uct_riemann_d
     use hydro_device, only: uct_chunk_t, uct_chunk, uct_chunk_halo_kernel, uct_chunk_cost_kernel
-#ifndef WITHOUTMPI
+#if !defined(WITHOUTMPI) && !defined(PAPER)
     use gpu_mpi, only: uct_exports, gpu_uct_pack, gpu_uct_exchange, gpu_uct_import
 #endif
 #endif
-#else
 #ifndef PAPER
+#ifdef MHD
+    use hydro_device, only: mhd_smem_t
+#else
     use hydro_device, only: hydro_smem_t
 #endif
 #endif
@@ -986,31 +994,35 @@ contains
     !
     integer(kind=4) :: head_idx, num_subgrids
     integer :: num_blocks
-#ifndef PAPER
+#if !defined(PAPER) || defined(MHD)
     integer(kind=cuda_stream_kind), parameter :: default_stream = 0
     integer(kind=cuda_stream_kind) :: stream
-    integer(kind=4) :: first, n
+    integer :: istat
+#endif
+#ifndef PAPER
+    integer(kind=4) :: first, n, shmem_bytes
     integer :: pass
+#ifdef MHD
+    type(mhd_smem_t) :: smem_probe
+#else
+    type(hydro_smem_t) :: smem_probe
+#endif
 #endif
     real(dp) :: dt, dx, smax_cap, gamma, smallr, smallc2, switch_llf_dmin, switch_llf_pmin, etamag
     integer :: slope, riemann, slope_mag, riemann2d
     logical :: induction, overlap
 #ifdef MHD
-    integer :: istat
-    integer(kind=4) :: shmem_bytes
-    type(mhd_smem_t) :: smem_probe
-#ifndef PAPER
+#ifdef PAPER
+    type(paper_mhd_storage_t) :: uct_smem_probe
+    integer, parameter :: uct_face_tiles = paper_mhd_tiles
+    integer, parameter :: uct_face_threads = paper_mhd_threads, uct_ghost_face_threads = paper_mhd_threads
+#else
     type(uct_ghost_smem_t) :: uct_ghost_smem_probe
     type(uct_face_smem_t) :: uct_face_smem_probe
+    integer, parameter :: uct_face_tiles = 1
+#endif
     type(uct_update_smem_t) :: uct_update_smem_probe
     integer(kind=8), parameter :: product_bytes = int(twotondim,8)*3*uct_product_fields*(storage_size(1.0_dp)/8)
-#endif
-#else
-#ifndef PAPER
-    integer :: istat
-    integer(kind=4) :: shmem_bytes
-    type(hydro_smem_t) :: smem_probe
-#endif
 #endif
 
     if(sim%r%verbose.and.sim%g%myid==1)write(*,'("   Entering gpu_godunov for level ",I2)')ilevel
@@ -1044,7 +1056,22 @@ contains
     overlap = godunov_overlap(sim)
 
     call nvtxStartRange("GPU Godunov", color=0)!green
+#ifdef MHD
+    if(uses_uct(riemann))then
+       uct_riemann_d = riemann
+       call gpu_godunov_uct()
+       call nvtxEndRange()
+       return
+    endif
+#endif
 #ifdef PAPER
+#ifdef MHD
+    call hydro_integrator_paper_mhd_kernel<<<dim3(num_blocks,paper_mhd_tiles,1),paper_mhd_threads>>>( &
+         & grid, uold, unew, bold, bnew, f, father, nbor, &
+         & head_idx, num_subgrids, no_list, .false., sim%m%ngridmax, ilevel, sim%r%levelmin, sim%r%nlevelmax, &
+         & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, slope_mag, riemann, riemann2d, &
+         & switch_llf_dmin, switch_llf_pmin, induction, etamag, constant_gravity)
+#else
 #if NSUBGRID >= 4
     if (slope >= 0 .and. slope <= 2) then
        if (sim%r%levelmin == sim%r%nlevelmax) then
@@ -1065,15 +1092,10 @@ contains
 #if NSUBGRID >= 4
     endif
 #endif
+#endif
     call GPU_Error_Check(__FILE__, __LINE__)
 #else
 #ifdef MHD
-    if(uses_uct(riemann))then
-       uct_riemann_d = riemann
-       call gpu_godunov_uct()
-       call nvtxEndRange()
-       return
-    endif
     shmem_bytes = storage_size(smem_probe) / 8
     istat = cudaFuncSetAttribute(hydro_integrator_kernel, &
          & cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_bytes)
@@ -1159,7 +1181,7 @@ contains
 #endif
     call nvtxEndRange()
 
-#ifndef PAPER
+#if !defined(PAPER) || defined(MHD)
   contains
 
     ! Work queued on stream from here on follows the work already queued on other.
@@ -1215,11 +1237,19 @@ contains
       group_size = max(1, min(256, capacity/max_octs_per_subgrid))
       if (int(sim%m%noct(ilevel),8)+ncache > capacity) allocate(cost(1+(max_count-1)/group_size))
 
+#ifdef PAPER
+      face_bytes = storage_size(uct_smem_probe)/8
+#else
       face_bytes = storage_size(uct_face_smem_probe)/8
+#endif
       istat = cudaFuncSetAttribute(uct_face_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, face_bytes)
       call check_smem(istat, face_bytes)
       if (ncache > 0 .and. sim%g%ncpu == 1) then
+#ifdef PAPER
+         ghost_bytes = face_bytes
+#else
          ghost_bytes = storage_size(uct_ghost_smem_probe)/8
+#endif
          istat = cudaFuncSetAttribute(uct_ghost_face_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, ghost_bytes)
          call check_smem(istat, ghost_bytes)
       endif
@@ -1232,7 +1262,7 @@ contains
       call check_smem(istat, update_bytes)
 
       stream = default_stream
-#ifndef WITHOUTMPI
+#if !defined(WITHOUTMPI) && !defined(PAPER)
       if (sim%g%ncpu > 1) then
          ! Peers need these faces for their chunks, and ranks can have different chunk counts.
          chunk%first = head_idx
@@ -1297,11 +1327,11 @@ contains
          ! Solve the first chunk's faces while peer products arrive. The default stream waits
          ! for those faces before importing products and updating the chunk.
          if (stream /= default_stream) call follow(stream, default_stream, godunov_ready)
-         call uct_face_kernel<<<chunk%nface, uct_face_threads, face_bytes, stream>>>(grid, uold, bold, f, nbor, &
-              & uct_products, uct_halo, gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, slope_mag, &
-              & induction, constant_gravity)
+         call uct_face_kernel<<<dim3(chunk%nface,uct_face_tiles,1),uct_face_threads,face_bytes,stream>>>( &
+              & grid, uold, bold, f, nbor, uct_products, uct_halo, gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, &
+              & slope, slope_mag, induction, constant_gravity)
          call GPU_Error_Check(__FILE__, __LINE__)
-#ifndef WITHOUTMPI
+#if !defined(WITHOUTMPI) && !defined(PAPER)
          if (sim%g%ncpu > 1) then
             if (stream /= default_stream) then
                call gpu_uct_exchange(ilevel, stride)
@@ -1318,22 +1348,21 @@ contains
             call GPU_Error_Check(__FILE__, __LINE__)
             num_ghost = uct_ghost_count
             if (num_ghost > 0) then
-               call uct_ghost_face_kernel<<<num_ghost, uct_ghost_face_threads, ghost_bytes>>>(grid, uold, bold, f, nbor, &
-                    & uct_products, uct_ghost_list, uct_slot, gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, &
-                    & slope, slope_mag, &
-                    & induction, constant_gravity)
+               call uct_ghost_face_kernel<<<dim3(num_ghost,uct_face_tiles,1),uct_ghost_face_threads,ghost_bytes>>>( &
+                    & grid, uold, bold, f, nbor, uct_products, uct_ghost_list, uct_slot, gamma, gamma_rad, &
+                    & smallr, smallc2, dt, dx, smax_cap, slope, slope_mag, induction, constant_gravity)
                call GPU_Error_Check(__FILE__, __LINE__)
                call uct_ghost_bn_kernel<<<num_ghost, 128>>>(bold, nbor, uct_products, uct_ghost_list, uct_slot)
                call GPU_Error_Check(__FILE__, __LINE__)
             endif
          endif
          if (sim%r%levelmin == sim%r%nlevelmax) then
-            call uct_update_kernel<<<chunk%count, uct_update_threads, update_bytes>>>(unew, bnew, nbor, uct_products, &
-                 & uct_slot, dt, dx, slope_mag, etamag)
+            call uct_update_kernel<<<dim3(chunk%count,uct_update_tiles,1),uct_update_threads,update_bytes>>>( &
+                 & unew, bnew, nbor, uct_products, uct_slot, dt, dx, slope_mag, etamag)
          else
-            call uct_update_amr_kernel<<<chunk%count, uct_update_amr_threads, update_bytes>>>(grid, unew, bnew, father, nbor, &
-                 & uct_products, uct_slot, sim%m%ngridmax, ilevel, sim%r%levelmin, sim%r%nlevelmax, &
-                 & dt, dx, slope_mag, etamag)
+            call uct_update_amr_kernel<<<dim3(chunk%count,uct_update_tiles,1),uct_update_amr_threads,update_bytes>>>( &
+                 & grid, unew, bnew, father, nbor, uct_products, uct_slot, sim%m%ngridmax, ilevel, sim%r%levelmin, &
+                 & sim%r%nlevelmax, dt, dx, slope_mag, etamag)
          endif
          call GPU_Error_Check(__FILE__, __LINE__)
          done = done + chunk%count
@@ -1423,27 +1452,32 @@ contains
   subroutine gpu_print_launch(sim)
     use ramses_commons, only: ramses_t
     use hydro_device, only: gpu_launch_target
-#ifndef PAPER
+#if defined(PAPER) && defined(MHD)
+    use hydro_device, only: hydro_integrator_paper_mhd_kernel, paper_mhd_threads
+#elif !defined(PAPER)
     use hydro_device, only: hydro_integrator_kernel, hydro_threads, hydro_minb
 #ifdef HYDRO_PAIR
     use hydro_device, only: hydro_integrator_pair_kernel, hydro_pair_threads, hydro_pair_minb
 #endif
+#endif
 #ifdef MHD
     use hydro_device, only: uct_face_kernel, uct_ghost_face_kernel, uct_update_kernel, uct_update_amr_kernel, &
-         & uct_face_threads, uct_face_minb, uct_ghost_face_threads, uct_ghost_face_minb, uct_update_threads, &
-         & uct_update_minb, uct_update_amr_threads, uct_update_amr_minb
-    use hydro_parameters, only: solver_uct_hlld, solver_uct_llf, solver_uct_hll
-#endif
-#endif
-#ifdef MHD
+         & uct_update_threads, uct_update_minb, uct_update_amr_threads, uct_update_amr_minb
+#ifndef PAPER
+    use hydro_device, only: uct_face_threads, uct_face_minb, uct_ghost_face_threads, uct_ghost_face_minb
     use hydro_device, only: nimhd_dt_kernel, nimhd_stage_kernel, nimhd_dt_threads, nimhd_dt_minb, &
          & nimhd_stage_threads, nimhd_stage_minb
+#endif
 #endif
     type(ramses_t), intent(in) :: sim
     type(cudaFuncAttributes) :: attr
     character(len=30) :: label
     integer :: istat, sm
     logical :: fused
+#if defined(PAPER) && defined(MHD)
+    integer, parameter :: uct_face_threads = paper_mhd_threads, uct_ghost_face_threads = paper_mhd_threads
+    integer, parameter :: uct_face_minb = 0, uct_ghost_face_minb = 0
+#endif
 
     if (sim%g%myid /= 1 .or. .not. sim%r%hydro) return
     sm = 0
@@ -1458,7 +1492,7 @@ contains
     endif
     label = 'kernel'
     write(*,'(3x,a,a8,a15,a13,a11)') label, 'threads', 'min blocks/SM', 'max threads', 'registers'
-#ifndef PAPER
+#if !defined(PAPER) || defined(MHD)
     if (.not. sim%r%static_gas) then
        fused = .true.
 #ifdef HYDRO_PAIR
@@ -1469,7 +1503,7 @@ contains
        endif
 #endif
 #ifdef MHD
-       if (sim%r%riemann == solver_uct_hlld .or. sim%r%riemann == solver_uct_llf .or. sim%r%riemann == solver_uct_hll) then
+       if (uses_uct(sim%r%riemann)) then
           istat = cudaFuncGetAttributes(attr, uct_face_kernel)
           call print_kernel('uct_face_kernel', uct_face_threads, uct_face_minb)
           if (sim%r%levelmin == sim%r%nlevelmax) then
@@ -1485,12 +1519,17 @@ contains
        endif
 #endif
        if (fused) then
+#ifdef PAPER
+          istat = cudaFuncGetAttributes(attr, hydro_integrator_paper_mhd_kernel)
+          call print_kernel('hydro_integrator_paper_mhd_kernel', paper_mhd_threads, 0)
+#else
           istat = cudaFuncGetAttributes(attr, hydro_integrator_kernel)
           call print_kernel('hydro_integrator_kernel', hydro_threads, hydro_minb)
+#endif
        endif
     endif
 #endif
-#ifdef MHD
+#if defined(MHD) && !defined(PAPER)
     if (sim%r%nimhd_solver /= 'unsplit') then
        istat = cudaFuncGetAttributes(attr, nimhd_dt_kernel)
        call print_kernel('nimhd_dt_kernel', nimhd_dt_threads, nimhd_dt_minb)
@@ -1585,14 +1624,14 @@ contains
     type(ramses_t), intent(inout) :: sim
     integer, intent(in) :: ilevel
     real(kind=8), intent(inout) :: dt
-#ifdef MHD
+#if defined(MHD) && !defined(PAPER)
     if (sim%r%nimhd_solver == 'unsplit' .or. sim%r%nimhd_composite .or. ilevel >= sim%r%nlevelmax) return
     if (sim%m%noct(ilevel) <= 0) return
     dt = min(dt, 0.5d0*nimhd_dt_parab(sim, ilevel, .true.))
 #endif
   end subroutine gpu_nimhd_dt
 
-#ifdef MHD
+#if defined(MHD) && !defined(PAPER)
   !> Coefficients of the split non-ideal MHD solver on the level and ghost octs, and the
   !> explicit diffusion time step over the edges of the level, or with coarse_fine over the
   !> edges between leaf and refined cells only.
@@ -1650,14 +1689,14 @@ contains
   !> @param[in] ipass : 1 before the Godunov step, 2 after set_uold
   !>
   subroutine gpu_nimhd_fine(sim, ilevel, ipass)
-#ifdef MHD
+#if defined(MHD) && !defined(PAPER)
     use nvtx
     use hydro_device, only: nimhd_stage_kernel, nimhd_stage_threads
 #endif
     use ramses_commons, only: ramses_t
     type(ramses_t), intent(inout) :: sim
     integer, intent(in) :: ilevel, ipass
-#ifdef MHD
+#if defined(MHD) && !defined(PAPER)
     integer(kind=4) :: head_oct, num_octs, head_sg, num_sg, head_cache, num_cache
     integer :: info, s, j
     real(kind=8) :: dt_parab, mut1
@@ -1756,7 +1795,7 @@ contains
 #endif
   end subroutine gpu_nimhd_fine
 
-#ifdef MHD
+#if defined(MHD) && !defined(PAPER)
   !> Number of substeps s and stage coefficients of the split non-ideal MHD solver for
   !> tau=dt/dt_parab, with the weights q of the stage operators in Y_s - Y_0 = sum_k q_k M(Y_k).
   !> The sts stages are the second-order Runge-Kutta-Gegenbauer scheme of Mattia et al. (2026),
