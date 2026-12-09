@@ -950,7 +950,11 @@ contains
     use nvtx
     use mdl_module, only: mdl_abort
 #ifdef PAPER
-    use hydro_device, only: hydro_integrator_paper_kernel
+    use hydro_device, only: hydro_integrator_paper_kernel, paper_tiles, paper_threads
+#if NSUBGRID >= 4
+    use hydro_device, only: hydro_integrator_paper_warp_kernel, hydro_integrator_paper_uniform_kernel, &
+         & paper_warp_threads, paper_warp_tiles
+#endif
 #else
     use hydro_device, only: hydro_integrator_kernel, hydro_threads
 #ifdef HYDRO_PAIR
@@ -982,9 +986,7 @@ contains
     !
     integer(kind=4) :: head_idx, num_subgrids
     integer :: num_blocks
-#ifdef PAPER
-    integer :: threads_per_block
-#else
+#ifndef PAPER
     integer(kind=cuda_stream_kind), parameter :: default_stream = 0
     integer(kind=cuda_stream_kind) :: stream
     integer(kind=4) :: first, n
@@ -1043,11 +1045,26 @@ contains
 
     call nvtxStartRange("GPU Godunov", color=0)!green
 #ifdef PAPER
-    threads_per_block = (2*nsubgrid + 4)**2
-    threads_per_block = ((threads_per_block + 31) / 32) * 32
-    call hydro_integrator_paper_kernel<<<num_blocks, threads_per_block>>>(grid, uold, unew, f, father, nbor, &
-         & head_idx, num_subgrids, sim%m%ngridmax, ilevel, sim%r%levelmin, sim%r%nlevelmax, &
-         & gamma, gamma_rad, dt, dx, smax_cap, slope, riemann, constant_gravity)
+#if NSUBGRID >= 4
+    if (slope >= 0 .and. slope <= 2) then
+       if (sim%r%levelmin == sim%r%nlevelmax) then
+          call hydro_integrator_paper_uniform_kernel<<<dim3(num_blocks,paper_warp_tiles,1),paper_warp_threads>>>( &
+               & grid, uold, unew, f, father, nbor, head_idx, num_subgrids, sim%m%ngridmax, &
+               & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, riemann, constant_gravity)
+       else
+          call hydro_integrator_paper_warp_kernel<<<dim3(num_blocks,paper_warp_tiles,1),paper_warp_threads>>>( &
+               & grid, uold, unew, f, father, nbor, head_idx, num_subgrids, sim%m%ngridmax, &
+               & ilevel < sim%r%nlevelmax, ilevel > sim%r%levelmin, &
+               & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, riemann, constant_gravity)
+       endif
+    else
+#endif
+       call hydro_integrator_paper_kernel<<<dim3(num_blocks,paper_tiles,1),paper_threads>>>(grid, uold, unew, f, father, nbor, &
+            & head_idx, num_subgrids, sim%m%ngridmax, ilevel, sim%r%levelmin, sim%r%nlevelmax, &
+            & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, riemann, constant_gravity)
+#if NSUBGRID >= 4
+    endif
+#endif
     call GPU_Error_Check(__FILE__, __LINE__)
 #else
 #ifdef MHD
@@ -5057,6 +5074,7 @@ contains
 
   end subroutine gpu_multipole_split
 
+#if NSUBGRID <= 4
   !> @brief
   !> Deposit gas multipoles on the rho array using CIC
   !>
@@ -5114,6 +5132,7 @@ contains
     end if
 
   end subroutine gpu_cic_multipole
+#endif
 
   subroutine gpu_cic_multipole2(sim, ilevel)
     use nvtx

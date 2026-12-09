@@ -12,7 +12,20 @@ module hydro_device
   ! Launch configuration of the tuned kernels (gpu_launch.h): threads per block, with which gpu_runner.cuf
   ! launches them, and minimum resident blocks per SM (0: no launch_bounds of their own)
   integer, parameter :: gpu_launch_target = GPU_LAUNCH_TARGET
+#ifndef PAPER
   integer, parameter :: hydro_threads = HYDRO_THREADS, hydro_minb = HYDRO_MINB
+#endif
+#ifdef PAPER
+  integer, parameter, private :: paper_tile = min(8,2*nsubgrid), paper_pitch = paper_tile+4
+  integer, parameter, private :: paper_tiles_axis = 2*nsubgrid/paper_tile
+  integer, parameter :: paper_tiles = paper_tiles_axis**2, paper_threads = 32*((paper_pitch**2+31)/32)
+#if NSUBGRID >= 4
+  integer, parameter, private :: paper_warp_tile = PAPER_WARP_TILE
+  integer, parameter, private :: paper_warp_axis = 2*nsubgrid/paper_warp_tile
+  integer, parameter :: paper_warp_threads = paper_warp_tile**2 + 4*paper_warp_tile
+  integer, parameter :: paper_warp_tiles = paper_warp_axis**2
+#endif
+#endif
 #ifdef HYDRO_PAIR
   integer, parameter :: hydro_pair_threads = HYDRO_PAIR_THREADS, hydro_pair_minb = HYDRO_PAIR_MINB
 #endif
@@ -8050,630 +8063,647 @@ contains
   end subroutine check_nan
   ! =========================================================================
 
-  ! =========================================================================
-  !> @brief Load conserved variables for a cell given a subgrid and a 1-based ubsgrid index. E.g. for an oct it runs from 1 to 6
-  attributes(device) function load_conserved(ix, iy, iz, uold, nbor, subgrid_idx) result(Uin)
-
-    real(kind=dp) :: Uin(1:nvar)
-
-    integer(kind=4), intent(in) :: ix, iy, iz
-    real(kind=dp), device :: uold(1:twotondim,1:nvar,*)
-    integer(kind=4), device :: nbor(1:subgridsize,*)
-    integer(kind=4), value :: subgrid_idx
-
-    integer :: jx, jy, jz, nbor_idx, cell_idx, oct_idx, ivar
-
-    jx = (ix - 1)/2 ! oct coordinates (zero based)
-    jy = (iy - 1)/2
-    jz = (iz - 1)/2
-    nbor_idx = 1 + jx + nsubgridp2 * jy + nsubgridp2sq * jz
-    cell_idx = ix - 2*jx + 2*((iy-1) - 2*jy) + 4*((iz-1) - 2*jz)
-    oct_idx = nbor(nbor_idx, subgrid_idx) ! Get idx of oct to load
-
-    ! Load the cell
-    do ivar = 1, nvar
-       Uin(ivar) = uold(cell_idx, ivar, oct_idx)
-    end do
-  end function load_conserved
-
-  ! =========================================================================
-  !> @brief Add to conserved variables for a cell given a subgrid and a 1-based ubsgrid index. E.g. for an oct it runs from 1 to 6
-  attributes(device) subroutine add_conserved(ix, iy, iz, dU, idim, unew, nbor, grid, father, subgrid_idx, ngridmax, &
-       & skip_refined_fluxes, coarse_update)
-
-    integer, value, intent(in) :: ix, iy, iz, idim
-    real(kind=dp), intent(in) :: dU(1:nvar)
-
-    real(kind=dp), device :: unew(1:twotondim,1:nvar,*)
-    integer(kind=4), device :: nbor(1:subgridsize,*)
-    type(oct), device :: grid(*)
-    integer, device :: father(*)
-    integer(kind=4), value :: subgrid_idx
-    integer, value :: ngridmax
-    logical, value :: skip_refined_fluxes, coarse_update
-
-    integer :: jx, jy, jz, kx, ky, kz, nbor_idx, cell_idx, oct_idx, father_oct_idx, ivar, info
-    integer :: nx, ny, nz, neighbor_cell_idx, neighbor_oct_idx
-
-    jx = (ix - 1)/2 ! oct coordinates (zero based)
-    jy = (iy - 1)/2
-    jz = (iz - 1)/2
-    nbor_idx = 1 + jx + nsubgridp2 * jy + nsubgridp2sq * jz
-
-    kx = (ix-1) - 2*jx ! cell coordinates (zero based)
-    ky = (iy-1) - 2*jy
-    kz = (iz-1) - 2*jz
-    cell_idx = 1 + kx + 2*ky + 4*kz
-
-    oct_idx = nbor(nbor_idx, subgrid_idx) ! Get oct to load
-
-    if (oct_idx <= 0 .or. oct_idx > ngridmax) return
-    if (skip_refined_fluxes) then
-       if (grid(oct_idx)%refined(cell_idx)) return
-    endif
-
-    nx = ix; ny = iy; nz = iz
-    if (idim == 1) nx = ix - 1
-    if (idim == 2) ny = iy - 1
-    if (idim == 3) nz = iz - 1
-    if (idim == 4) nx = ix + 1
-    if (idim == 5) ny = iy + 1
-    if (idim == 6) nz = iz + 1
-
-    jx = (nx - 1)/2
-    jy = (ny - 1)/2
-    jz = (nz - 1)/2
-    nbor_idx = 1 + jx + nsubgridp2 * jy + nsubgridp2sq * jz
-
-    kx = (nx-1) - 2*jx
-    ky = (ny-1) - 2*jy
-    kz = (nz-1) - 2*jz
-    neighbor_cell_idx = 1 + kx + 2*ky + 4*kz
-    neighbor_oct_idx = nbor(nbor_idx, subgrid_idx)
-
-    if (neighbor_oct_idx <= 0) return
-    if (skip_refined_fluxes .and. .not. is_interpolated(neighbor_oct_idx, ngridmax)) then
-       if (grid(neighbor_oct_idx)%refined(neighbor_cell_idx)) return
-    endif
-
-    ! Accumulate flux to the cell
-    do ivar = 1, nvar
-       unew(cell_idx, ivar, oct_idx) = unew(cell_idx, ivar, oct_idx) + dU(ivar)
-    end do
-
-    if (.not. coarse_update) return
-    if (.not. is_interpolated(neighbor_oct_idx, ngridmax)) return
-
-    father_oct_idx = father(neighbor_oct_idx)
-    cell_idx = parent_cell_idx(grid(neighbor_oct_idx)%ckey, grid(father_oct_idx)%ckey)
-    do ivar = 1, nvar
-       info = atomicadd(unew(cell_idx, ivar, father_oct_idx), -dU(ivar) / real(twotondim, kind=dp))
-    end do
-  end subroutine add_conserved
-
-  ! ---------------------------------------------------------------------------
-  ! Device subroutine: compute slopes qds(ix,iy,ivar,dir) for one (ix,iy) point
-  ! qds stores the gradient dqds, including the 1/dx factor.
-  ! slope_type: 0=zero, 1=minmod, 2=moncen, 3=positivity-preserving 3D unsplit
-  ! q_storage layout: (1:m+4, 1:m+4, nvar, 3) with slots im(=prev), ic(=curr), ip(=next)
-  ! qds layout: (2:m+3, 2:m+3, nvar, 3) with slots for X/Y/Z slopes.
-  ! ---------------------------------------------------------------------------
-  attributes(device) subroutine compute_slopes(q_storage, qds, ix, iy, ic, im, ip, idx, slope_type, mf, nvar)
-    implicit none
-    integer, value :: ix, iy, ic, im, ip, mf, nvar, slope_type
-    real(kind=dp), value :: idx
-    real(kind=dp), intent(in)  :: q_storage(1:mf, 1:mf, nvar, 3)
-    real(kind=dp), intent(out) :: qds(2:mf-1, 2:mf-1, nvar, 3)
-
-    integer  :: ivar
-    real(kind=dp) :: dlft, drgt, dcen, dsgn, slop, dlim, dfx, dfy, dfz, dff
-    real(kind=dp) :: vmin, vmax
-    real(kind=dp) :: dflll,dflml,dflrl,dfmll,dfmml,dfmrl,dfrll,dfrml,dfrrl
-    real(kind=dp) :: dfllm,dflmm,dflrm,dfmlm,dfmmm,dfmrm,dfrlm,dfrmm,dfrrm
-    real(kind=dp) :: dfllr,dflmr,dflrr,dfmlr,dfmmr,dfmrr,dfrlr,dfrmr,dfrrr
-    real(kind=dp), parameter :: half = 0.5_dp, zero = 0.0_dp, one = 1.0_dp
-
-    select case (slope_type)
-
-    case (0)
-      do ivar = 1, nvar
-        qds(ix,iy,ivar,1) = zero
-        qds(ix,iy,ivar,2) = zero
-        qds(ix,iy,ivar,3) = zero
-      end do
-
-    case (1)
-      ! minmod: slope = min(|dlft|, |drgt|) with common sign, else 0
-      do ivar = 1, nvar
-        ! X
-        dlft = q_storage(ix,  iy,  ivar,ic) - q_storage(ix-1,iy,  ivar,ic)
-        drgt = q_storage(ix+1,iy,  ivar,ic) - q_storage(ix,  iy,  ivar,ic)
-        if (dlft*drgt <= zero) then
-          qds(ix,iy,ivar,1) = zero
-        else if (dlft > zero) then
-          qds(ix,iy,ivar,1) = min(dlft, drgt) * idx
-        else
-          qds(ix,iy,ivar,1) = max(dlft, drgt) * idx
-        end if
-        ! Y
-        dlft = q_storage(ix,  iy,  ivar,ic) - q_storage(ix,  iy-1,ivar,ic)
-        drgt = q_storage(ix,  iy+1,ivar,ic) - q_storage(ix,  iy,  ivar,ic)
-        if (dlft*drgt <= zero) then
-          qds(ix,iy,ivar,2) = zero
-        else if (dlft > zero) then
-          qds(ix,iy,ivar,2) = min(dlft, drgt) * idx
-        else
-          qds(ix,iy,ivar,2) = max(dlft, drgt) * idx
-        end if
-        ! Z
-        dlft = q_storage(ix,  iy,  ivar,ic) - q_storage(ix,  iy,  ivar,im)
-        drgt = q_storage(ix,  iy,  ivar,ip) - q_storage(ix,  iy,  ivar,ic)
-        if (dlft*drgt <= zero) then
-          qds(ix,iy,ivar,3) = zero
-        else if (dlft > zero) then
-          qds(ix,iy,ivar,3) = min(dlft, drgt) * idx
-        else
-          qds(ix,iy,ivar,3) = max(dlft, drgt) * idx
-        end if
-      end do
-
-    case (2)
-      ! moncen: slope = sign(dcen)*min(|dcen|, 2|dlft|, 2|drgt|), 0 if sign change
-      do ivar = 1, nvar
-        ! X
-        dlft = 2.0_dp*(q_storage(ix,  iy,  ivar,ic) - q_storage(ix-1,iy,  ivar,ic))
-        drgt = 2.0_dp*(q_storage(ix+1,iy,  ivar,ic) - q_storage(ix,  iy,  ivar,ic))
-        dcen = half*(dlft + drgt) * half
-        dsgn = sign(one, dcen)
-        slop = min(abs(dlft), abs(drgt))
-        dlim = merge(zero, slop, (dlft*drgt <= zero))
-        qds(ix,iy,ivar,1) = dsgn * min(dlim, abs(dcen)) * idx
-        ! Y
-        dlft = 2.0_dp*(q_storage(ix,  iy,  ivar,ic) - q_storage(ix,  iy-1,ivar,ic))
-        drgt = 2.0_dp*(q_storage(ix,  iy+1,ivar,ic) - q_storage(ix,  iy,  ivar,ic))
-        dcen = half*(dlft + drgt) * half
-        dsgn = sign(one, dcen)
-        slop = min(abs(dlft), abs(drgt))
-        dlim = merge(zero, slop, (dlft*drgt <= zero))
-        qds(ix,iy,ivar,2) = dsgn * min(dlim, abs(dcen)) * idx
-        ! Z
-        dlft = 2.0_dp*(q_storage(ix,  iy,  ivar,ic) - q_storage(ix,  iy,  ivar,im))
-        drgt = 2.0_dp*(q_storage(ix,  iy,  ivar,ip) - q_storage(ix,  iy,  ivar,ic))
-        dcen = half*(dlft + drgt) * half
-        dsgn = sign(one, dcen)
-        slop = min(abs(dlft), abs(drgt))
-        dlim = merge(zero, slop, (dlft*drgt <= zero))
-        qds(ix,iy,ivar,3) = dsgn * min(dlim, abs(dcen)) * idx
-      end do
-
-    case (3)
-      ! positivity-preserving 3D unsplit: uses all 27 neighbours
-      do ivar = 1, nvar
-        dflll = q_storage(ix-1,iy-1,ivar,im) - q_storage(ix,iy,ivar,ic)
-        dflml = q_storage(ix-1,iy,  ivar,im) - q_storage(ix,iy,ivar,ic)
-        dflrl = q_storage(ix-1,iy+1,ivar,im) - q_storage(ix,iy,ivar,ic)
-        dfmll = q_storage(ix,  iy-1,ivar,im) - q_storage(ix,iy,ivar,ic)
-        dfmml = q_storage(ix,  iy,  ivar,im) - q_storage(ix,iy,ivar,ic)
-        dfmrl = q_storage(ix,  iy+1,ivar,im) - q_storage(ix,iy,ivar,ic)
-        dfrll = q_storage(ix+1,iy-1,ivar,im) - q_storage(ix,iy,ivar,ic)
-        dfrml = q_storage(ix+1,iy,  ivar,im) - q_storage(ix,iy,ivar,ic)
-        dfrrl = q_storage(ix+1,iy+1,ivar,im) - q_storage(ix,iy,ivar,ic)
-
-        dfllm = q_storage(ix-1,iy-1,ivar,ic) - q_storage(ix,iy,ivar,ic)
-        dflmm = q_storage(ix-1,iy,  ivar,ic) - q_storage(ix,iy,ivar,ic)
-        dflrm = q_storage(ix-1,iy+1,ivar,ic) - q_storage(ix,iy,ivar,ic)
-        dfmlm = q_storage(ix,  iy-1,ivar,ic) - q_storage(ix,iy,ivar,ic)
-        dfmmm = zero
-        dfmrm = q_storage(ix,  iy+1,ivar,ic) - q_storage(ix,iy,ivar,ic)
-        dfrlm = q_storage(ix+1,iy-1,ivar,ic) - q_storage(ix,iy,ivar,ic)
-        dfrmm = q_storage(ix+1,iy,  ivar,ic) - q_storage(ix,iy,ivar,ic)
-        dfrrm = q_storage(ix+1,iy+1,ivar,ic) - q_storage(ix,iy,ivar,ic)
-
-        dfllr = q_storage(ix-1,iy-1,ivar,ip) - q_storage(ix,iy,ivar,ic)
-        dflmr = q_storage(ix-1,iy,  ivar,ip) - q_storage(ix,iy,ivar,ic)
-        dflrr = q_storage(ix-1,iy+1,ivar,ip) - q_storage(ix,iy,ivar,ic)
-        dfmlr = q_storage(ix,  iy-1,ivar,ip) - q_storage(ix,iy,ivar,ic)
-        dfmmr = q_storage(ix,  iy,  ivar,ip) - q_storage(ix,iy,ivar,ic)
-        dfmrr = q_storage(ix,  iy+1,ivar,ip) - q_storage(ix,iy,ivar,ic)
-        dfrlr = q_storage(ix+1,iy-1,ivar,ip) - q_storage(ix,iy,ivar,ic)
-        dfrmr = q_storage(ix+1,iy,  ivar,ip) - q_storage(ix,iy,ivar,ic)
-        dfrrr = q_storage(ix+1,iy+1,ivar,ip) - q_storage(ix,iy,ivar,ic)
-
-        vmin = min(dflll,dflml,dflrl,dfmll,dfmml,dfmrl,dfrll,dfrml,dfrrl, &
-                   dfllm,dflmm,dflrm,dfmlm,dfmmm,dfmrm,dfrlm,dfrmm,dfrrm, &
-                   dfllr,dflmr,dflrr,dfmlr,dfmmr,dfmrr,dfrlr,dfrmr,dfrrr)
-        vmax = max(dflll,dflml,dflrl,dfmll,dfmml,dfmrl,dfrll,dfrml,dfrrl, &
-                   dfllm,dflmm,dflrm,dfmlm,dfmmm,dfmrm,dfrlm,dfrmm,dfrrm, &
-                   dfllr,dflmr,dflrr,dfmlr,dfmmr,dfmrr,dfrlr,dfrmr,dfrrr)
-
-        dfx = half*(q_storage(ix+1,iy,  ivar,ic) - q_storage(ix-1,iy,  ivar,ic))
-        dfy = half*(q_storage(ix,  iy+1,ivar,ic) - q_storage(ix,  iy-1,ivar,ic))
-        dfz = half*(q_storage(ix,  iy,  ivar,ip) - q_storage(ix,  iy,  ivar,im))
-        dff = half*(abs(dfx) + abs(dfy) + abs(dfz))
-
-        if (dff > zero) then
-          slop = min(one, min(abs(vmin), abs(vmax)) / dff)
-        else
-          slop = one
-        end if
-
-        qds(ix,iy,ivar,1) = slop * dfx * idx
-        qds(ix,iy,ivar,2) = slop * dfy * idx
-        qds(ix,iy,ivar,3) = slop * dfz * idx
-      end do
-
-    end select
-  end subroutine compute_slopes
-
-   ! =========================================================================
 #ifdef PAPER
-#if NVAR>5
-#error "hydro_integrator_paper_kernel does not support non-thermal energies or passive scalars; use the default GPU hydro integrator"
+#if NVAR != 5 || NDIM != 3 || defined(MHD)
+#error "PAPER requires 3D hydrodynamics with five conserved variables"
 #endif
-   ! > @brief Paper hydro kernel solves HD in planes to minimise usage of shared memory without recomputing anything.
+
+  attributes(device) function paper_primitive(uold, f, constant_gravity, cell, oct_idx, gamma, smallr, smallp, hdt) result(q)
+    real(dp), device :: uold(1:twotondim,1:nvar,*), f(1:twotondim,1:ndim,*), constant_gravity(3)
+    integer, value :: cell, oct_idx
+    real(dp), value :: gamma, smallr, smallp, hdt
+    real(dp) :: q(nvar), rho, mx, my, mz, invd
+
+    rho = max(uold(cell,1,oct_idx),smallr)
+    mx = uold(cell,2,oct_idx)
+    my = uold(cell,3,oct_idx)
+    mz = uold(cell,4,oct_idx)
+    invd = 1.0_dp/rho
+    q(1) = rho
+    q(2) = mx*invd
+    q(3) = my*invd
+    q(4) = mz*invd
+    q(5) = max((gamma-1.0_dp)*(uold(cell,5,oct_idx) - 0.5_dp*(mx*mx + (my*my + mz*mz))*invd), rho*smallp)
+#ifdef GRAV
+    q(2) = q(2) + hdt*f(cell,1,oct_idx)
+    q(3) = q(3) + hdt*f(cell,2,oct_idx)
+    q(4) = q(4) + hdt*f(cell,3,oct_idx)
+#else
+    q(2) = q(2) + hdt*constant_gravity(1)
+    q(3) = q(3) + hdt*constant_gravity(2)
+    q(4) = q(4) + hdt*constant_gravity(3)
+#endif
+  end function paper_primitive
+
+  attributes(device) subroutine paper_unsplit(qm, qc, qp, lane, center, sx, sy, sz)
+    real(dp), intent(in) :: qm(paper_pitch**2), qc(paper_pitch**2), qp(paper_pitch**2)
+    integer, value :: lane
+    real(dp), value :: center
+    real(dp), intent(out) :: sx, sy, sz
+    real(dp) :: lo, hi, dx, dy, dz, mag, limit
+    integer :: i, j, p
+
+    lo = center
+    hi = center
+    do j = -paper_pitch, paper_pitch, paper_pitch
+       do i = -1, 1
+          p = lane + i + j
+          lo = min(lo,qm(p),qc(p),qp(p))
+          hi = max(hi,qm(p),qc(p),qp(p))
+       end do
+    end do
+    dx = 0.5_dp*(qc(lane+1) - qc(lane-1))
+    dy = 0.5_dp*(qc(lane+paper_pitch) - qc(lane-paper_pitch))
+    dz = 0.5_dp*(qp(lane) - qm(lane))
+    mag = 0.5_dp*(abs(dx) + abs(dy) + abs(dz))
+    limit = 1.0_dp
+    if (mag > 0.0_dp) limit = min(limit,min(center-lo,hi-center)/mag)
+    sx = 0.5_dp*(limit*dx)
+    sy = 0.5_dp*(limit*dy)
+    sz = 0.5_dp*(limit*dz)
+  end subroutine paper_unsplit
+
+  attributes(device) function paper_predict(qc, sx, sy, sz, invd, dtdx, gamma) result(pred)
+    real(dp), intent(in) :: qc(nvar), sx(nvar), sy(nvar), sz(nvar)
+    real(dp), value :: invd, dtdx, gamma
+    real(dp) :: pred(nvar), divv
+
+    divv = sx(2) + sy(3) + sz(4)
+    pred(1) = qc(1) - dtdx*(qc(2)*sx(1) + qc(3)*sy(1) + qc(4)*sz(1) + divv*qc(1))
+    pred(2) = qc(2) - dtdx*(qc(2)*sx(2) + qc(3)*sy(2) + qc(4)*sz(2) + invd*sx(5))
+    pred(3) = qc(3) - dtdx*(qc(2)*sx(3) + qc(3)*sy(3) + qc(4)*sz(3) + invd*sy(5))
+    pred(4) = qc(4) - dtdx*(qc(2)*sx(4) + qc(3)*sy(4) + qc(4)*sz(4) + invd*sz(5))
+    pred(5) = qc(5) - dtdx*(qc(2)*sx(5) + qc(3)*sy(5) + qc(4)*sz(5) + divv*gamma*qc(5))
+  end function paper_predict
+
+  attributes(device) function paper_face_state(q, dq, side, qcenter, smallr, smallp) result(face)
+    real(dp), intent(in) :: q(nvar), dq(nvar), qcenter(nvar)
+    real(dp), value :: side, smallr, smallp
+    real(dp) :: face(nvar)
+
+    face = q + side*dq
+    if (face(1) < smallr) face(1) = qcenter(1)
+    if (face(5) < smallp) face(5) = qcenter(5)
+  end function paper_face_state
+
+  attributes(device) function paper_flux(ql, qr, normal, gamma, gamma_rad, smallr, smallc2, smax_cap, riemann) result(flux)
+    real(dp), intent(in) :: ql(nvar), qr(nvar)
+    integer, value :: normal, riemann
+    real(dp), value :: gamma, smallr, smallc2, smax_cap
+    real(dp), device :: gamma_rad(1:nener+1)
+    real(dp) :: flux(nvar)
+    type(primitive_t) :: left, right
+    type(conserved_t) :: solved
+    integer :: t1, t2
+
+    t1 = mod(normal,3) + 1
+    t2 = mod(normal+1,3) + 1
+    left = primitive_t(ql(1),ql(normal+1),ql(t1+1),ql(t2+1),ql(5))
+    right = primitive_t(qr(1),qr(normal+1),qr(t1+1),qr(t2+1),qr(5))
+    solved = riemann_fluxes(left,right,gamma,gamma_rad,smallr,smallc2,smax_cap,riemann)
+    flux(1) = solved%density
+    flux(normal+1) = solved%momentum_x
+    flux(t1+1) = solved%momentum_y
+    flux(t2+1) = solved%momentum_z
+    flux(5) = solved%energy
+  end function paper_flux
+
+  ! A zero status masks a face endpoint. Negative statuses identify
+  ! interpolated octs and carry their index for coarse reflux.
+  attributes(device) integer function paper_amr_cell(grid, oct_idx, cell, ngridmax, skip_refined) result(status)
+    type(oct), device :: grid(*)
+    integer, value :: oct_idx, cell, ngridmax
+    logical, value :: skip_refined
+
+    status = 0
+    if (oct_idx <= 0) return
+    if (is_interpolated(oct_idx,ngridmax)) then
+       status = -oct_idx
+       return
+    endif
+    if (skip_refined) then
+       if (grid(oct_idx)%refined(cell)) return
+    endif
+    status = oct_idx
+  end function paper_amr_cell
+
+  attributes(device) subroutine paper_reflux(grid, unew, father, ghost, flux, scale)
+    type(oct), device :: grid(*)
+    real(dp), device :: unew(1:twotondim,1:nvar,*)
+    integer, device :: father(*)
+    integer, value :: ghost
+    real(dp), intent(in) :: flux(nvar)
+    real(dp), value :: scale
+    integer :: parent, cell, iv
+    real(dp) :: old
+
+    parent = father(ghost)
+    cell = parent_cell_idx(grid(ghost)%ckey,grid(parent)%ckey)
+    do iv = 1, nvar
+       old = atomicadd(unew(cell,iv,parent),scale*flux(iv))
+    end do
+  end subroutine paper_reflux
+
+  ! One block sweeps an xy tile in z. A lane owns one column and carries its
+  ! z states and partial update across iterations. Only xy data crosses lanes.
   attributes(global) subroutine hydro_integrator_paper_kernel(grid, uold, unew, f, father, nbor, &
        & head_idx, num_subgrids, ngridmax, ilevel, levelmin, levelmax, &
-       & gamma, gamma_rad, dt, dx, smax_cap, slope, riemann, constant_gravity)
+       & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, riemann, constant_gravity)
     type(oct), device :: grid(*)
-    integer, device :: father(*)
-    integer, device :: nbor(1:subgridsize,*)
-    real(kind=dp), device :: constant_gravity(1:3)
-    real(kind=dp), device :: f(1:twotondim,1:ndim,*)
-    real(kind=dp), device :: uold(1:twotondim,1:nvar,*)
-    real(kind=dp), device :: unew(1:twotondim,1:nvar,*)
-    integer(kind=4), intent(in), value :: head_idx
-    integer(kind=4), intent(in), value :: num_subgrids
-    integer, intent(in), value :: ngridmax
-    integer, intent(in), value :: ilevel, levelmin, levelmax
-    real(kind=dp), intent(in), value :: gamma
-    real(kind=dp), device :: gamma_rad(1:nener+1)
-    real(kind=dp), intent(in), value :: dt
-    real(kind=dp), intent(in), value :: dx, smax_cap
-    integer, intent(in), value :: slope
-    integer, intent(in), value :: riemann
+    integer, device :: father(*), nbor(1:subgridsize,*)
+    real(dp), device :: constant_gravity(3), f(1:twotondim,1:ndim,*)
+    real(dp), device :: uold(1:twotondim,1:nvar,*), unew(1:twotondim,1:nvar,*)
+    real(dp), device :: gamma_rad(1:nener+1)
+    integer, value :: head_idx, num_subgrids, ngridmax, ilevel, levelmin, levelmax, slope, riemann
+    real(dp), value :: gamma, smallr, smallc2, dt, dx, smax_cap
 
-    ! Local variables
-    integer :: thread_idx, block_idx, subgrid_idx
-    integer, dimension(3), parameter :: mult = (/ 1, nsubgridp2, nsubgridp2sq /)
-    integer, parameter :: i_rho = 1, i_px = 2, i_py = 3, i_pz = 4, i_ene = 5
+    integer, parameter :: m = 2*nsubgrid, p = paper_pitch, nplane = p*p
+    real(dp), shared :: plane(nplane,nvar), qxp(nplane,nvar), qyp(nplane,nvar)
+    real(dp), shared :: fx(nplane,nvar), fy(nplane,nvar)
+    integer, shared :: cell_status(nplane,2)
+    integer :: subgrid_idx, lane, ix, iy, iz, tx, ty, xoff, yoff, gx, gy, cell_xy, nbor_xy
+    integer :: iv, cell, oct_idx, oct_prev, oct_cur, status_cur, status_prev, status_slot
+    real(dp) :: dtdx, hdt, smallp, invd, reflux_scale
+    real(dp) :: qm(nvar), qc(nvar), qp(nvar), sx(nvar), sy(nvar), sz(nvar), pred(nvar)
+    real(dp) :: zleft(nvar), zflux(nvar), zlast(nvar), xy(nvar), ql(nvar), qr(nvar), face_flux(nvar)
+    logical :: load, owned, trace, trace_xy, xface, yface, amr, skip_refined, reflux, valid
 
-    ! ifwd gives the index mapping for transformation of variables
-    integer, parameter :: ifwd(nvar,3) = reshape( (/ i_rho, i_px, i_py, i_pz, i_ene, &
-                                                     i_rho, i_py, i_pz, i_px, i_ene, &
-                                                     i_rho, i_pz, i_px, i_py, i_ene /), (/ nvar,3 /) )
+    if (blockIdx%x > num_subgrids) return
+    subgrid_idx = head_idx + blockIdx%x - 1
+    xoff = mod(blockIdx%y-1,paper_tiles_axis)*paper_tile
+    yoff = (blockIdx%y-1)/paper_tiles_axis*paper_tile
+    tx = paper_tile
+    ty = paper_tile
 
-    ! Size of local stencil without ghost cells
-    integer, parameter :: m = 2 * nsubgrid
-    integer, parameter :: nb = 2 ! number of ghost cells == 1 oct
-    integer, parameter :: mf = m + 2*nb ! size of local stencil incl ghost cells
-    integer, parameter :: mf2 = mf**2   ! 2D size of local stencil incl ghost cells
+    lane = threadIdx%x
+    ix = mod(lane-1,p)
+    iy = (lane-1)/p
+    gx = xoff + ix
+    gy = yoff + iy
+    cell_xy = 1 + mod(gx,2) + 2*mod(gy,2)
+    nbor_xy = 1 + gx/2 + nsubgridp2*(gy/2)
+    load = ix <= tx+3 .and. iy <= ty+3
+    owned = ix >= 2 .and. ix <= tx+1 .and. iy >= 2 .and. iy <= ty+1
+    trace_xy = (ix >= 1 .and. ix <= tx+2 .and. iy >= 2 .and. iy <= ty+1) .or. &
+         & (ix >= 2 .and. ix <= tx+1 .and. iy >= 1 .and. iy <= ty+2)
+    xface = ix >= 2 .and. ix <= tx+2 .and. iy >= 2 .and. iy <= ty+1
+    yface = ix >= 2 .and. ix <= tx+1 .and. iy >= 2 .and. iy <= ty+2
 
-    ! Density and pressure floors
-    real(kind=dp), parameter :: smallr = 1d-10
-    real(kind=dp), parameter :: smallc = 1d-10
-    real(kind=dp), parameter :: smallc_squared = (1d-10)**2
-    real(kind=dp), parameter :: smallp = smallr * smallc_squared
+    dtdx = dt/dx
+    hdt = 0.5_dp*dt
+    smallp = smallr*smallc2
+    skip_refined = ilevel < levelmax
+    reflux = ilevel > levelmin
+    amr = skip_refined .or. reflux
+    if (reflux) reflux_scale = dtdx/real(twotondim,dp)
 
-    ! Local device arrays (shared memory)
-    real(dp), shared :: q_storage(1:m+4,1:m+4,nvar,3)
-    real(dp), shared :: qds(2:m+3,2:m+3,nvar,3)
-    real(dp), shared :: qdt(2:m+3,2:m+3,nvar)
-    real(dp), shared :: qL(2:m+3,2:m+3,nvar)
-    real(dp), shared :: qR(2:m+3,2:m+3,nvar)
+    if (load) then
+       oct_cur = nbor(nbor_xy,subgrid_idx)
+       qm = paper_primitive(uold,f,constant_gravity,cell_xy,oct_cur,gamma,smallr,smallc2/gamma,hdt)
+       qc = paper_primitive(uold,f,constant_gravity,cell_xy+4,oct_cur,gamma,smallr,smallc2/gamma,hdt)
+    endif
 
-    ! Total memory usage: ((m+4)**2*3 + (m+2)**2*7) * nvar * (4: single, 8: double) bytes
-    ! m = 2*nsubgrid
-    ! m= 2:  4 kB (FP32)   9 kB (FP64)
-    ! m= 4:  9 kB (FP32)  17 kB (FP64)
-    ! m= 8: 22 kB (FP32)  44 kB (FP64)
-    ! m=16: 68 kB (FP32) 135 kB (FP64)
-
-    ! Thread-private variables
-    integer(kind=4) :: ix, iy, iz, ivar, im, ic, ip
-    real(dp), value :: Uin(nvar), dU(nvar), invD, Ekin, div_v, hdx, dtdx, idx, wgt
-    type(primitive_t) :: left_state, right_state
-    type(conserved_t) :: flux_result
-
-    thread_idx = threadIdx%x - 1       ! Thread index in x dimension (0 to blockDim%x-1)
-    block_idx = blockIdx%x - 1         ! Block index in x dimension (0 to num_subgrids-1)
-    subgrid_idx = head_idx + block_idx ! Get subgrid index for this block
-
-    ! Get thread and block indices
-    iy = thread_idx / mf + 1
-    ix = 1 + thread_idx - (iy - 1) * mf
-    subgrid_idx = head_idx + block_idx ! Get subgrid index
-
-    ! FIXME: if nsubgrid is large (=>4) and this is an MHD kernel
-    ! FIXME: to minimise shared memory load we may want to tile the ix-iy plane as well
-    ! FIXME: and let different blocks work on different tiles. This keeps a long z-direciton
-    ! FIXME: but minimise shared memory usage
-
-    ! Initialize constants
-    dtdx = dt / dx
-    hdx = 0.5_dp*dx
-    idx = 1.0_dp / dx
-
-    ! Main iz loop over subgrid
-    do iz = 0, m+3
-       ! 1) update slot position
-       im = mod(iz+1,3)+1
-       ic = mod(iz+2,3)+1
-       ip = mod(iz+3,3)+1
-
-       associate(flux => q_storage(:,:, :,im))  ! Reuse q_storage for fluxes to save shared memory
-
-       ! 2) compute primitive variables at cell centers for iz+1 (qp)
-       if (ix <= m+4 .and. iy <= m+4) then
-          Uin = load_conserved(ix, iy, iz+1, uold, nbor, subgrid_idx) ! load conserved variables for iz+1 into registers
-          invD = 1.0_dp / Uin(i_rho)
-          q_storage(ix,iy,i_rho,ip) = Uin(i_rho)
-          q_storage(ix,iy,i_px,ip)  = Uin(i_px) * invD
-          q_storage(ix,iy,i_py,ip)  = Uin(i_py) * invD
-          q_storage(ix,iy,i_pz,ip)  = Uin(i_pz) * invD
-          Ekin = 0.5_dp * ( Uin(i_px) * q_storage(ix,iy,i_px,ip) + &
-               Uin(i_py) * q_storage(ix,iy,i_py,ip) + &
-               Uin(i_pz) * q_storage(ix,iy,i_pz,ip) )
-          q_storage(ix,iy,i_ene,ip) = (gamma - 1.0_dp)*(Uin(i_ene) - Ekin)
-       end if
-
-       if (iz <= 1) cycle ! no slopes or fluxes to compute yet
-       call syncthreads()
-
-       ! 3) compute slopes qds at cell centers for index iz
-       if (ix >= 2 .and. ix <= m+3 .and. iy >= 2 .and. iy <= m+3) then
-          do ivar = 1, nvar
-             ! X direction
-             qds(ix,iy,ivar,1) = slope_moncen(q_storage(ix-1,iy,ivar,ic), q_storage(ix,iy,ivar,ic), q_storage(ix+1,iy,ivar,ic), slope) * idx
-
-             ! Y direction
-             qds(ix,iy,ivar,2) = slope_moncen(q_storage(ix,iy-1,ivar,ic), q_storage(ix,iy,ivar,ic), q_storage(ix,iy+1,ivar,ic), slope) * idx
-
-             ! Z direction
-             qds(ix,iy,ivar,3) = slope_moncen(q_storage(ix,iy,ivar,im), q_storage(ix,iy,ivar,ic), q_storage(ix,iy,ivar,ip), slope) * idx
+    ! z=1 initializes the left trace, and z=m+2 closes the last owned plane.
+    do iz = 1, m+2
+       ! The next stencil load may start while other lanes are still
+       ! gathering this plane's reflux neighbors. Alternate status slots.
+       if (amr) status_slot = mod(iz,2) + 1
+       if (load) then
+          oct_idx = oct_cur
+          if (mod(iz,2) == 1) oct_idx = nbor(nbor_xy+nsubgridp2sq*((iz+1)/2),subgrid_idx)
+          qp = paper_primitive(uold,f,constant_gravity,cell_xy+4*mod(iz+1,2),oct_idx,gamma,smallr,smallc2/gamma,hdt)
+          if (amr) then
+             cell = cell_xy + 4*mod(iz,2)
+             status_cur = paper_amr_cell(grid,oct_cur,cell,ngridmax,skip_refined)
+             cell_status(lane,status_slot) = status_cur
+          endif
+          do iv = 1, nvar
+             plane(lane,iv) = qc(iv)
           end do
-          ! Gradients of the normal velocity limited by the momentum of the neighbors, as normal_bound
-          wgt = 2.0_dp*idx/q_storage(ix,iy,i_rho,ic)
-          qds(ix,iy,i_px,1) = momentum_slope(qds(ix,iy,i_px,1), q_storage(ix-1,iy,i_px,ic), q_storage(ix,iy,i_px,ic), q_storage(ix+1,iy,i_px,ic), &
-               & wgt*q_storage(ix-1,iy,i_rho,ic), wgt*q_storage(ix+1,iy,i_rho,ic))
-          qds(ix,iy,i_py,2) = momentum_slope(qds(ix,iy,i_py,2), q_storage(ix,iy-1,i_py,ic), q_storage(ix,iy,i_py,ic), q_storage(ix,iy+1,i_py,ic), &
-               & wgt*q_storage(ix,iy-1,i_rho,ic), wgt*q_storage(ix,iy+1,i_rho,ic))
-          qds(ix,iy,i_pz,3) = momentum_slope(qds(ix,iy,i_pz,3), q_storage(ix,iy,i_pz,im), q_storage(ix,iy,i_pz,ic), q_storage(ix,iy,i_pz,ip), &
-               & wgt*q_storage(ix,iy,i_rho,im), wgt*q_storage(ix,iy,i_rho,ip))
-        ! FIXME, other slopes ideally inlined, and at the very least cleaned up to lessen register pressure and branches
-        ! FIXME see how this is done in the code above
-        !call compute_slopes(q_storage, qds, ix, iy, ic, im, ip, idx, slope, mf, nvar)
-       end if
-       !call syncthreads()
-
-       ! 4) compute time prediction qdt at cell centers for index iz
-       ! FIXME: we need to add external forces and/or constant gravity source terms here as well
-       if (ix >= 2 .and. ix <= m+3 .and. iy >= 2 .and. iy <= m+3) then
-          ! div_v = dv_x/dx + dv_y/dy + dv_z/dz
-          div_v = qds(ix,iy,i_px,1) + qds(ix,iy,i_py,2) + qds(ix,iy,i_pz,3)
-          ! drhodt = - v.grad(rho) - rho div(v)
-          qdt(ix,iy,i_rho) = q_storage(ix,iy,i_rho,ic) - 0.5_dp*dt*( &
-               q_storage(ix,iy,i_px,ic)*qds(ix,iy,i_rho,1) + q_storage(ix,iy,i_py,ic)*qds(ix,iy,i_rho,2) + &
-               q_storage(ix,iy,i_pz,ic)*qds(ix,iy,i_rho,3) + q_storage(ix,iy,i_rho,ic)*div_v )
-          ! dP/dt = -v*grad(P) - gamma*P*div(v)
-          qdt(ix,iy,i_ene) = q_storage(ix,iy,i_ene,ic) - 0.5_dp*dt*( &
-               q_storage(ix,iy,i_px,ic)*qds(ix,iy,i_ene,1) + q_storage(ix,iy,i_py,ic)*qds(ix,iy,i_ene,2) + &
-               q_storage(ix,iy,i_pz,ic)*qds(ix,iy,i_ene,3) + gamma*q_storage(ix,iy,i_ene,ic)*div_v )
-          ! dv_i/dt = - v.grad(v_i) - 1/rho grad(P)
-          invD = 1.0_dp / q_storage(ix,iy,i_rho,ic)
-          qdt(ix,iy,i_px) = q_storage(ix,iy,i_px,ic) - 0.5_dp*dt*( &
-               q_storage(ix,iy,i_px,ic)*qds(ix,iy,i_px,1) + q_storage(ix,iy,i_py,ic)*qds(ix,iy,i_px,2) + &
-               q_storage(ix,iy,i_pz,ic)*qds(ix,iy,i_px,3) + invD*qds(ix,iy,i_ene,1) )
-          qdt(ix,iy,i_py) = q_storage(ix,iy,i_py,ic) - 0.5_dp*dt*( &
-               q_storage(ix,iy,i_px,ic)*qds(ix,iy,i_py,1) + q_storage(ix,iy,i_py,ic)*qds(ix,iy,i_py,2) + &
-               q_storage(ix,iy,i_pz,ic)*qds(ix,iy,i_py,3) + invD*qds(ix,iy,i_ene,2) )
-          qdt(ix,iy,i_pz) = q_storage(ix,iy,i_pz,ic) - 0.5_dp*dt*( &
-               q_storage(ix,iy,i_px,ic)*qds(ix,iy,i_pz,1) + q_storage(ix,iy,i_py,ic)*qds(ix,iy,i_pz,2) + &
-               q_storage(ix,iy,i_pz,ic)*qds(ix,iy,i_pz,3) + invD*qds(ix,iy,i_ene,3) )
-       end if
-
-       ! 5) Z-direction flux and update
-       if (iz > 2) then
-          !call syncthreads()
-          ! Compute qR for z-direction
-          if (ix >= 3 .and. ix <= m+2 .and. iy >= 3 .and. iy <= m+2) then
-             do ivar = 1, nvar
-                qR(ix,iy,ivar) = qdt(ix,iy,ifwd(ivar,3)) - hdx * qds(ix,iy,ifwd(ivar,3),3)
-                if (ivar == i_rho) then
-                   if (qR(ix,iy,i_rho) < smallr) qR(ix,iy,i_rho) = q_storage(ix,iy,i_rho,ic)
-                else if (ivar == i_ene) then
-                   if (qR(ix,iy,i_ene) < smallp) qR(ix,iy,i_ene) = q_storage(ix,iy,i_ene,ic)
-                end if
+          ! The unsplit limiter needs adjacent columns in all three planes.
+          if (slope == 3) then
+             do iv = 1, nvar
+                fx(lane,iv) = qm(iv)
+                fy(lane,iv) = qp(iv)
              end do
-          end if
-          !call syncthreads()
-
-          ! Compute flux for z-direction
-          if (ix >= 3 .and. ix <= m+2 .and. iy >= 3 .and. iy <= m+2) then
-             left_state%density    = qL(ix,iy,i_rho)
-             left_state%velocity_x = qL(ix,iy,i_px)
-             left_state%velocity_y = qL(ix,iy,i_py)
-             left_state%velocity_z = qL(ix,iy,i_pz)
-             left_state%pressure   = qL(ix,iy,i_ene)
-
-             right_state%density    = qR(ix,iy,i_rho)
-             right_state%velocity_x = qR(ix,iy,i_px)
-             right_state%velocity_y = qR(ix,iy,i_py)
-             right_state%velocity_z = qR(ix,iy,i_pz)
-             right_state%pressure   = qR(ix,iy,i_ene)
-
-             flux_result = riemann_fluxes(left_state, right_state, gamma, gamma_rad, smallr, smallc_squared, smax_cap, riemann)
-
-             flux(ix,iy,i_rho) = flux_result%density
-             flux(ix,iy,i_pz ) = flux_result%momentum_x
-             flux(ix,iy,i_px ) = flux_result%momentum_y
-             flux(ix,iy,i_py ) = flux_result%momentum_z
-             flux(ix,iy,i_ene) = flux_result%energy
-          end if
-          !call syncthreads()
-
-          ! Update Uout from z-direction flux
-          if (ix >= 3 .and. ix <= m+2 .and. iy >= 3 .and. iy <= m+2) then
-             if (iz == 3) then
-                do ivar = 1, nvar
-                   dU(ivar) = dtdx*flux(ix,iy,ivar)
-                end do
-                call add_conserved(ix,iy,iz,dU,3,unew,nbor,grid,father,subgrid_idx,ngridmax, &
-                     & ilevel < levelmax, ilevel > levelmin)
-             else if (iz == m+3) then
-                do ivar = 1, nvar
-                   dU(ivar) = - dtdx*flux(ix,iy,ivar)
-                end do
-                call add_conserved(ix,iy,iz-1,dU,6,unew,nbor,grid,father,subgrid_idx,ngridmax, &
-                     & ilevel < levelmax, ilevel > levelmin)
-             else ! 3 < iz <= m+2
-                do ivar = 1, nvar
-                   dU(ivar) = - dtdx*flux(ix,iy,ivar)
-                end do
-                call add_conserved(ix,iy,iz-1,dU,6,unew,nbor,grid,father,subgrid_idx,ngridmax, &
-                     & ilevel < levelmax, ilevel > levelmin)
-                do ivar = 1, nvar
-                   dU(ivar) = dtdx*flux(ix,iy,ivar)
-                end do
-                call add_conserved(ix,iy,iz,dU,3,unew,nbor,grid,father,subgrid_idx,ngridmax, &
-                     & ilevel < levelmax, ilevel > levelmin)
-             end if
-          end if
-       end if
+          endif
+       endif
        call syncthreads()
 
-       ! X-direction and Y-direction (iz >= 3 .and. iz <= m+2)
-       if (iz >= 3 .and. iz <= m+2) then
-          ! Compute qL and qR for x-direction
-          if (ix >= 3 .and. ix <= m+3 .and. iy >= 3 .and. iy <= m+2) then
-             do ivar = 1, nvar
-                qL(ix,iy,ivar) = qdt(ix-1,iy,ivar) + hdx * qds(ix-1,iy,ivar,1)
-                qR(ix,iy,ivar) = qdt(ix  ,iy,ivar) - hdx * qds(ix  ,iy,ivar,1)
-                if (ivar == i_rho) then
-                   if (qL(ix,iy,i_rho) < smallr) qL(ix,iy,i_rho) = q_storage(ix-1,iy,i_rho,ic)
-                   if (qR(ix,iy,i_rho) < smallr) qR(ix,iy,i_rho) = q_storage(ix,iy,i_rho,ic)
-                else if (ivar == i_ene) then
-                   if (qL(ix,iy,i_ene) < smallp) qL(ix,iy,i_ene) = q_storage(ix-1,iy,i_ene,ic)
-                   if (qR(ix,iy,i_ene) < smallp) qR(ix,iy,i_ene) = q_storage(ix,iy,i_ene,ic)
-                end if
-             end do
-          end if
-          !call syncthreads()
+       trace = owned .or. (iz >= 2 .and. iz <= m+1 .and. trace_xy)
+       if (trace) then
+          pred = qc
+          sx = 0.0_dp; sy = 0.0_dp; sz = 0.0_dp
+          if (slope /= 0) then
+             if (slope == 3) then
+                do iv = 1, nvar
+                   call paper_unsplit(fx(:,iv),plane(:,iv),fy(:,iv),lane,qc(iv),sx(iv),sy(iv),sz(iv))
+                end do
+             else
+                do iv = 1, nvar
+                   sx(iv) = 0.5_dp*slope_moncen(plane(lane-1,iv),qc(iv),plane(lane+1,iv),slope)
+                   sy(iv) = 0.5_dp*slope_moncen(plane(lane-p,iv),qc(iv),plane(lane+p,iv),slope)
+                   sz(iv) = 0.5_dp*slope_moncen(qm(iv),qc(iv),qp(iv),slope)
+                end do
+             endif
+             invd = 1.0_dp/qc(1)
+             sx(2) = momentum_slope(sx(2),plane(lane-1,2),qc(2),plane(lane+1,2),plane(lane-1,1)*invd,plane(lane+1,1)*invd)
+             sy(3) = momentum_slope(sy(3),plane(lane-p,3),qc(3),plane(lane+p,3),plane(lane-p,1)*invd,plane(lane+p,1)*invd)
+             sz(4) = momentum_slope(sz(4),qm(4),qc(4),qp(4),qm(1)*invd,qp(1)*invd)
+             pred = paper_predict(qc,sx,sy,sz,invd,dtdx,gamma)
+          endif
+       endif
 
-          ! Compute flux for x-direction
-          if (ix >= 3 .and. ix <= m+3 .and. iy >= 3 .and. iy <= m+2) then
-             left_state%density    = qL(ix,iy,i_rho)
-             left_state%velocity_x = qL(ix,iy,i_px)
-             left_state%velocity_y = qL(ix,iy,i_py)
-             left_state%velocity_z = qL(ix,iy,i_pz)
-             left_state%pressure   = qL(ix,iy,i_ene)
+       if (owned) then
+          if (iz >= 2) then
+             valid = .true.
+             if (amr) valid = status_prev /= 0 .and. status_cur /= 0
+             if (valid) then
+                qr = paper_face_state(pred,sz,-1.0_dp,qc,smallr,smallp)
+                zflux = paper_flux(zleft,qr,3,gamma,gamma_rad,smallr,smallc2,smax_cap,riemann)
+                if (reflux) then
+                   if (iz <= m+1 .and. status_cur > 0 .and. oct_cur <= ngridmax .and. status_prev < 0) &
+                        & call paper_reflux(grid,unew,father,oct_prev,zflux,-reflux_scale)
+                   if (iz >= 3 .and. status_prev > 0 .and. oct_prev <= ngridmax .and. status_cur < 0) &
+                        & call paper_reflux(grid,unew,father,oct_cur,zflux,reflux_scale)
+                endif
+             else
+                zflux = 0.0_dp
+             endif
+             valid = iz >= 3
+             if (amr) valid = valid .and. status_prev > 0 .and. oct_prev <= ngridmax
+             if (valid) then
+                cell = cell_xy + 4*mod(iz-1,2)
+                do iv = 1, nvar
+                   unew(cell,iv,oct_prev) = unew(cell,iv,oct_prev) + dtdx*(xy(iv) + zlast(iv) - zflux(iv))
+                end do
+             endif
+             zlast = zflux
+          endif
+          zleft = paper_face_state(pred,sz,1.0_dp,qc,smallr,smallp)
+       endif
 
-             right_state%density    = qR(ix,iy,i_rho)
-             right_state%velocity_x = qR(ix,iy,i_px)
-             right_state%velocity_y = qR(ix,iy,i_py)
-             right_state%velocity_z = qR(ix,iy,i_pz)
-             right_state%pressure   = qR(ix,iy,i_ene)
-
-             flux_result = riemann_fluxes(left_state, right_state, gamma, gamma_rad, smallr, smallc_squared, smax_cap, riemann)
-
-             flux(ix,iy,i_rho) = flux_result%density
-             flux(ix,iy,i_px ) = flux_result%momentum_x
-             flux(ix,iy,i_py ) = flux_result%momentum_y
-             flux(ix,iy,i_pz ) = flux_result%momentum_z
-             flux(ix,iy,i_ene) = flux_result%energy
-          end if
+       if (iz >= 2 .and. iz <= m+1) then
+          if (trace_xy) then
+             qxp(lane,:) = paper_face_state(pred,sx,1.0_dp,qc,smallr,smallp)
+             qyp(lane,:) = paper_face_state(pred,sy,1.0_dp,qc,smallr,smallp)
+          endif
           call syncthreads()
 
-          ! Update Uout from x-direction flux
-          if (ix >= 3 .and. ix <= m+2 .and. iy >= 3 .and. iy <= m+2) then
-             do ivar = 1, nvar
-                dU(ivar) = dtdx*flux(ix,iy,ivar)
-             end do
-             call add_conserved(ix,iy,iz,dU,1,unew,nbor,grid,father,subgrid_idx,ngridmax, &
-                  & ilevel < levelmax, ilevel > levelmin)
-             do ivar = 1, nvar
-                dU(ivar) = - dtdx*flux(ix+1,iy,ivar)
-             end do
-             call add_conserved(ix,iy,iz,dU,4,unew,nbor,grid,father,subgrid_idx,ngridmax, &
-                  & ilevel < levelmax, ilevel > levelmin)
-          end if
+          ! Solve the low face once inside a tile. Adjacent tiles independently
+          ! compute the same shared boundary flux and update only their own cells.
+          if (xface) then
+             valid = .true.
+             if (amr) valid = cell_status(lane-1,status_slot) /= 0 .and. status_cur /= 0
+             if (valid) then
+                ql = qxp(lane-1,:)
+                qr = paper_face_state(pred,sx,-1.0_dp,qc,smallr,smallp)
+                face_flux = paper_flux(ql,qr,1,gamma,gamma_rad,smallr,smallc2,smax_cap,riemann)
+                fx(lane,:) = face_flux
+             else
+                fx(lane,:) = 0.0_dp
+             endif
+          endif
+          if (yface) then
+             valid = .true.
+             if (amr) valid = cell_status(lane-p,status_slot) /= 0 .and. status_cur /= 0
+             if (valid) then
+                ql = qyp(lane-p,:)
+                qr = paper_face_state(pred,sy,-1.0_dp,qc,smallr,smallp)
+                face_flux = paper_flux(ql,qr,2,gamma,gamma_rad,smallr,smallc2,smax_cap,riemann)
+                fy(lane,:) = face_flux
+             else
+                fy(lane,:) = 0.0_dp
+             endif
+          endif
           call syncthreads()
 
-          ! Compute qL and qR for y-direction
-          if (ix >= 3 .and. ix <= m+2 .and. iy >= 3 .and. iy <= m+3) then
-             do ivar = 1, nvar
-                qL(ix,iy,ivar) = qdt(ix,iy-1,ifwd(ivar,2)) + hdx * qds(ix,iy-1,ifwd(ivar,2),2)
-                qR(ix,iy,ivar) = qdt(ix,iy  ,ifwd(ivar,2)) - hdx * qds(ix,iy  ,ifwd(ivar,2),2)
-                if (ivar == i_rho) then
-                   if (qL(ix,iy,i_rho) < smallr) qL(ix,iy,i_rho) = q_storage(ix,iy-1,i_rho,ic)
-                   if (qR(ix,iy,i_rho) < smallr) qR(ix,iy,i_rho) = q_storage(ix,iy,i_rho,ic)
-                else if (ivar == i_ene) then
-                   if (qL(ix,iy,i_ene) < smallp) qL(ix,iy,i_ene) = q_storage(ix,iy-1,i_ene,ic)
-                   if (qR(ix,iy,i_ene) < smallp) qR(ix,iy,i_ene) = q_storage(ix,iy,i_ene,ic)
-                end if
+          if (owned) then
+             do iv = 1, nvar
+                xy(iv) = (fx(lane,iv) - fx(lane+1,iv)) + (fy(lane,iv) - fy(lane+p,iv))
              end do
-          end if
-          !call syncthreads()
-
-          ! Compute flux for y-direction
-          if (ix >= 3 .and. ix <= m+2 .and. iy >= 3 .and. iy <= m+3) then
-             left_state%density    = qL(ix,iy,i_rho)
-             left_state%velocity_x = qL(ix,iy,i_px)
-             left_state%velocity_y = qL(ix,iy,i_py)
-             left_state%velocity_z = qL(ix,iy,i_pz)
-             left_state%pressure   = qL(ix,iy,i_ene)
-
-             right_state%density    = qR(ix,iy,i_rho)
-             right_state%velocity_x = qR(ix,iy,i_px)
-             right_state%velocity_y = qR(ix,iy,i_py)
-             right_state%velocity_z = qR(ix,iy,i_pz)
-             right_state%pressure   = qR(ix,iy,i_ene)
-
-             flux_result = riemann_fluxes(left_state, right_state, gamma, gamma_rad, smallr, smallc_squared, smax_cap, riemann)
-
-             flux(ix,iy,i_rho) = flux_result%density
-             flux(ix,iy,i_py ) = flux_result%momentum_x
-             flux(ix,iy,i_pz ) = flux_result%momentum_y
-             flux(ix,iy,i_px ) = flux_result%momentum_z
-             flux(ix,iy,i_ene) = flux_result%energy
-          end if
+             if (reflux) then
+                if (status_cur > 0 .and. oct_cur <= ngridmax) then
+                   if (cell_status(lane-1,status_slot) < 0) then
+                      face_flux = fx(lane,:)
+                      call paper_reflux(grid,unew,father,-cell_status(lane-1,status_slot),face_flux,-reflux_scale)
+                   endif
+                   if (cell_status(lane+1,status_slot) < 0) then
+                      face_flux = fx(lane+1,:)
+                      call paper_reflux(grid,unew,father,-cell_status(lane+1,status_slot),face_flux,reflux_scale)
+                   endif
+                   if (cell_status(lane-p,status_slot) < 0) then
+                      face_flux = fy(lane,:)
+                      call paper_reflux(grid,unew,father,-cell_status(lane-p,status_slot),face_flux,-reflux_scale)
+                   endif
+                   if (cell_status(lane+p,status_slot) < 0) then
+                      face_flux = fy(lane+p,:)
+                      call paper_reflux(grid,unew,father,-cell_status(lane+p,status_slot),face_flux,reflux_scale)
+                   endif
+                endif
+             endif
+          endif
+          if (slope == 3) call syncthreads()
+       else if (iz == 1) then
+          ! The first plane is used by the z predictor even without xy fluxes.
           call syncthreads()
+       endif
 
-          ! Update Uout from y-direction flux
-          if (ix >= 3 .and. ix <= m+2 .and. iy >= 3 .and. iy <= m+2) then
-             do ivar = 1, nvar
-                dU(ivar) = dtdx*flux(ix,iy,ivar)
-             end do
-             call add_conserved(ix,iy,iz,dU,2,unew,nbor,grid,father,subgrid_idx,ngridmax, &
-                  & ilevel < levelmax, ilevel > levelmin)
-             do ivar = 1, nvar
-                dU(ivar) = - dtdx*flux(ix,iy+1,ivar)
-             end do
-             call add_conserved(ix,iy,iz,dU,5,unew,nbor,grid,father,subgrid_idx,ngridmax, &
-                  & ilevel < levelmax, ilevel > levelmin)
-          end if
-          call syncthreads()
-       end if
-
-       ! Compute left face for z-direction for next iteration
-       if (iz >= 2 .and. iz <= m+2) then
-          if (ix >= 3 .and. ix <= m+3 .and. iy >= 3 .and. iy <= m+3) then
-             do ivar = 1, nvar
-                qL(ix,iy,ivar) = qdt(ix,iy,ifwd(ivar,3)) + hdx * qds(ix,iy,ifwd(ivar,3),3)
-                if (ivar == i_rho) then
-                   if (qL(ix,iy,i_rho) < smallr) qL(ix,iy,i_rho) = q_storage(ix,iy,i_rho,ic)
-                else if (ivar == i_ene) then
-                   if (qL(ix,iy,i_ene) < smallp) qL(ix,iy,i_ene) = q_storage(ix,iy,i_ene,ic)
-                end if
-             end do
-          end if
-          !call syncthreads()
-       end if
-
-       end associate
-
-    end do ! iz loop
-
+       if (load) then
+          qm = qc
+          qc = qp
+          if (amr) status_prev = status_cur
+          oct_prev = oct_cur
+          oct_cur = oct_idx
+       endif
+    end do
   end subroutine hydro_integrator_paper_kernel
+
+#if NSUBGRID >= 4
+  ! Tile faces may be solved by both tiles. Only the tile that owns the
+  ! fine cell next to an interpolated oct can send the coarse correction.
+  attributes(device) subroutine paper_warp_reflux(grid, unew, father, left, right, left_owned, right_owned, ngridmax, flux, scale)
+    type(oct), device :: grid(*)
+    real(dp), device :: unew(1:twotondim,1:nvar,*)
+    integer, device :: father(*)
+    integer, value :: left, right, ngridmax
+    logical, value :: left_owned, right_owned
+    real(dp), intent(in) :: flux(nvar)
+    real(dp), value :: scale
+
+    if (left < 0 .and. right_owned .and. right > 0 .and. right <= ngridmax) then
+       call paper_reflux(grid,unew,father,-left,flux,-scale)
+    else if (right < 0 .and. left_owned .and. left > 0 .and. left <= ngridmax) then
+       call paper_reflux(grid,unew,father,-right,flux,scale)
+    endif
+  end subroutine paper_warp_reflux
+
+  ! Interior lanes trace one column each. The remaining lanes trace the four
+  ! tile edges. Only primitive values are needed in the second layer of the halo.
+  attributes(device) subroutine paper_warp_sweep(grid, uold, unew, f, father, nbor, &
+       & head_idx, num_subgrids, ngridmax, skip_refined, reflux, &
+       & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, riemann, constant_gravity)
+    type(oct), device :: grid(*)
+    integer, device :: father(*), nbor(1:subgridsize,*)
+    real(dp), device :: constant_gravity(3), f(1:twotondim,1:ndim,*)
+    real(dp), device :: uold(1:twotondim,1:nvar,*), unew(1:twotondim,1:nvar,*)
+    real(dp), device :: gamma_rad(1:nener+1)
+    integer, value :: head_idx, num_subgrids, ngridmax, slope, riemann
+    logical, value :: skip_refined, reflux
+    real(dp), value :: gamma, smallr, smallc2, dt, dx, smax_cap
+
+    integer, parameter :: m = 2*nsubgrid, t = paper_warp_tile, p = t+4
+    real(dp), shared :: plane(p*p,nvar), yplus(t*(t+1),nvar), fy(t*(t+1),nvar)
+    real(dp), shared :: xplus_edge(2*t,nvar), fx_edge(t,nvar)
+    integer, shared :: cell_status(p*p)
+    integer :: subgrid_idx, lane, ix, iy, iz, xoff, yoff, gx, gy, side, along
+    integer :: cell_xy, nbor_xy, pos, ypos, iv, cell, oct_idx, oct_prev, oct_cur
+    integer :: outer_cell, outer_nbor, outer_pos, outer_oct
+    integer :: status_cur, status_prev, status_left
+    real(dp) :: dtdx, hdt, smallp, invd, update, reflux_scale
+    real(dp) :: qm(nvar), qc(nvar), qp(nvar), sx(nvar), sy(nvar), sz(nvar), pred(nvar)
+    real(dp) :: zleft(nvar), zflux(nvar), zlast(nvar), xy(nvar), ql(nvar), qr(nvar), xp(nvar), fx(nvar)
+    real(dp) :: face_flux(nvar)
+    logical :: owned, load_outer, xy_plane, amr, valid
+
+    if (blockIdx%x > num_subgrids) return
+    subgrid_idx = head_idx + blockIdx%x - 1
+    xoff = mod(blockIdx%y-1,paper_warp_axis)*t
+    yoff = (blockIdx%y-1)/paper_warp_axis*t
+
+    lane = threadIdx%x-1
+    owned = lane < t*t
+    if (owned) then
+       ix = 2 + mod(lane,t)
+       iy = 2 + lane/t
+    else
+       along = 2 + mod(lane-t*t,t)
+       side = (lane-t*t)/t
+       select case (side)
+       case (0)
+          ix = 1; iy = along
+       case (1)
+          ix = t+2; iy = along
+       case (2)
+          ix = along; iy = 1
+       case (3)
+          ix = along; iy = t+2
+       end select
+    endif
+    gx = xoff + ix
+    gy = yoff + iy
+    cell_xy = 1 + mod(gx,2) + 2*mod(gy,2)
+    nbor_xy = 1 + gx/2 + nsubgridp2*(gy/2)
+    pos = 1 + ix + p*iy
+    ypos = ix-1 + t*(iy-1)
+
+    side = paper_warp_threads-1-lane
+    load_outer = slope /= 0 .and. side < 4*t+4
+    if (load_outer) then
+       along = 2 + mod(side,t)
+       select case (side/t)
+       case (0)
+          gx = 0; gy = along
+       case (1)
+          gx = t+3; gy = along
+       case (2)
+          gx = along; gy = 0
+       case (3)
+          gx = along; gy = t+3
+       case (4)
+          gx = 1 + (t+1)*mod(side-4*t,2)
+          gy = 1 + (t+1)*((side-4*t)/2)
+       end select
+       outer_pos = 1 + gx + p*gy
+       gx = xoff + gx
+       gy = yoff + gy
+       outer_cell = 1 + mod(gx,2) + 2*mod(gy,2)
+       outer_nbor = 1 + gx/2 + nsubgridp2*(gy/2)
+    endif
+
+    dtdx = dt/dx
+    hdt = 0.5_dp*dt
+    smallp = smallr*smallc2
+    amr = skip_refined .or. reflux
+    reflux_scale = dtdx/real(twotondim,dp)
+    status_prev = 1
+    status_cur = 1
+    status_left = 1
+    oct_cur = nbor(nbor_xy,subgrid_idx)
+    qm = paper_primitive(uold,f,constant_gravity,cell_xy,oct_cur,gamma,smallr,smallc2/gamma,hdt)
+    qc = paper_primitive(uold,f,constant_gravity,cell_xy+4,oct_cur,gamma,smallr,smallc2/gamma,hdt)
+
+    do iz = 1, m+2
+       xy_plane = iz >= 2 .and. iz <= m+1
+       oct_idx = oct_cur
+       if (mod(iz,2) == 1) oct_idx = nbor(nbor_xy+nsubgridp2sq*((iz+1)/2),subgrid_idx)
+       qp = paper_primitive(uold,f,constant_gravity,cell_xy+4*mod(iz+1,2),oct_idx,gamma,smallr,smallc2/gamma,hdt)
+       if (amr .and. (owned .or. xy_plane)) then
+          cell = cell_xy + 4*mod(iz,2)
+          status_cur = paper_amr_cell(grid,oct_cur,cell,ngridmax,skip_refined)
+       endif
+       if (slope /= 0) then
+          plane(pos,:) = qc
+          if (load_outer .and. xy_plane) then
+             outer_oct = nbor(outer_nbor+nsubgridp2sq*(iz/2),subgrid_idx)
+             plane(outer_pos,:) = paper_primitive(uold,f,constant_gravity,outer_cell+4*mod(iz,2), &
+                  & outer_oct,gamma,smallr,smallc2/gamma,hdt)
+          endif
+          call syncthreads()
+       endif
+
+       if (owned .or. xy_plane) then
+          pred = qc
+          sx = 0.0_dp; sy = 0.0_dp; sz = 0.0_dp
+          if (slope /= 0) then
+             do iv = 1, nvar
+                sx(iv) = 0.5_dp*slope_moncen(plane(pos-1,iv),qc(iv),plane(pos+1,iv),slope)
+                sy(iv) = 0.5_dp*slope_moncen(plane(pos-p,iv),qc(iv),plane(pos+p,iv),slope)
+                sz(iv) = 0.5_dp*slope_moncen(qm(iv),qc(iv),qp(iv),slope)
+             end do
+             invd = 1.0_dp/qc(1)
+             sx(2) = momentum_slope(sx(2),plane(pos-1,2),qc(2),plane(pos+1,2),plane(pos-1,1)*invd,plane(pos+1,1)*invd)
+             sy(3) = momentum_slope(sy(3),plane(pos-p,3),qc(3),plane(pos+p,3),plane(pos-p,1)*invd,plane(pos+p,1)*invd)
+             sz(4) = momentum_slope(sz(4),qm(4),qc(4),qp(4),qm(1)*invd,qp(1)*invd)
+             pred = paper_predict(qc,sx,sy,sz,invd,dtdx,gamma)
+          endif
+       endif
+
+       if (owned) then
+          if (iz >= 2) then
+             if (status_prev /= 0 .and. status_cur /= 0) then
+                qr = paper_face_state(pred,sz,-1.0_dp,qc,smallr,smallp)
+                zflux = paper_flux(zleft,qr,3,gamma,gamma_rad,smallr,smallc2,smax_cap,riemann)
+                if (reflux .and. min(status_prev,status_cur) < 0) then
+                   call paper_warp_reflux(grid,unew,father,status_prev,status_cur,iz >= 3,iz <= m+1, &
+                        & ngridmax,zflux,reflux_scale)
+                endif
+             else
+                zflux = 0.0_dp
+             endif
+             valid = iz >= 3
+             if (amr) valid = valid .and. status_prev > 0 .and. oct_prev <= ngridmax
+             if (valid) then
+                cell = cell_xy + 4*mod(iz-1,2)
+                do iv = 1, nvar
+                   update = (zlast(iv) - zflux(iv))*dtdx + xy(iv)
+                   unew(cell,iv,oct_prev) = unew(cell,iv,oct_prev) + update
+                end do
+             endif
+             zlast = zflux
+          endif
+          zleft = paper_face_state(pred,sz,1.0_dp,qc,smallr,smallp)
+       endif
+
+       if (xy_plane) then
+          if (amr) cell_status(pos) = status_cur
+          if (owned .or. ix == 1) xp = paper_face_state(pred,sx,1.0_dp,qc,smallr,smallp)
+          if (ix == 1) xplus_edge(iy-1,:) = xp
+          if (ix == t+1 .and. owned) xplus_edge(t+iy-1,:) = xp
+          if (owned .or. iy == 1) yplus(ypos,:) = paper_face_state(pred,sy,1.0_dp,qc,smallr,smallp)
+          call syncthreads()
+
+          if (owned .or. ix == t+2) then
+             if (owned) then
+                ! All lanes of each owned warp participate, even at row boundaries.
+                do iv = 1, nvar
+                   ql(iv) = __shfl_up(xp(iv),1)
+                end do
+                if (ix == 2) ql = xplus_edge(iy-1,:)
+             else
+                ql = xplus_edge(t+iy-1,:)
+             endif
+             if (amr) status_left = cell_status(pos-1)
+             if (status_left /= 0 .and. status_cur /= 0) then
+                qr = paper_face_state(pred,sx,-1.0_dp,qc,smallr,smallp)
+                face_flux = paper_flux(ql,qr,1,gamma,gamma_rad,smallr,smallc2,smax_cap,riemann)
+                if (reflux .and. min(status_left,status_cur) < 0) then
+                   call paper_warp_reflux(grid,unew,father,status_left,status_cur,ix > 2,owned, &
+                        & ngridmax,face_flux,reflux_scale)
+                endif
+             else
+                face_flux = 0.0_dp
+             endif
+             if (owned) then
+                fx = face_flux
+             else
+                fx_edge(iy-1,:) = face_flux
+             endif
+          endif
+          if (owned .or. iy == t+2) then
+             if (amr) status_left = cell_status(pos-p)
+             if (status_left /= 0 .and. status_cur /= 0) then
+                ql = yplus(ypos-t,:)
+                qr = paper_face_state(pred,sy,-1.0_dp,qc,smallr,smallp)
+                face_flux = paper_flux(ql,qr,2,gamma,gamma_rad,smallr,smallc2,smax_cap,riemann)
+                if (reflux .and. min(status_left,status_cur) < 0) then
+                   call paper_warp_reflux(grid,unew,father,status_left,status_cur,iy > 2,owned, &
+                        & ngridmax,face_flux,reflux_scale)
+                endif
+             else
+                face_flux = 0.0_dp
+             endif
+             fy(ypos-t,:) = face_flux
+          endif
+          ! The face producers have finished reading cell_status before the next
+          ! plane can publish its statuses.
+          call syncthreads()
+
+          if (owned) then
+             do iv = 1, nvar
+                qr(iv) = __shfl_down(fx(iv),1)
+             end do
+             if (ix == t+1) qr = fx_edge(iy-1,:)
+             do iv = 1, nvar
+                xy(iv) = (fx(iv) - qr(iv))*dtdx
+                xy(iv) = (fy(ypos-t,iv) - fy(ypos,iv))*dtdx + xy(iv)
+             end do
+          endif
+       else if (slope /= 0 .and. iz == 1) then
+          ! Before the next plane overwrites the primitive stencil.
+          call syncthreads()
+       endif
+
+       qm = qc
+       qc = qp
+       if (amr .and. owned) status_prev = status_cur
+       oct_prev = oct_cur
+       oct_cur = oct_idx
+    end do
+  end subroutine paper_warp_sweep
+
+  ! Separate entry points let the compiler remove AMR face masks and reflux from uniform runs.
+  attributes(global) PAPER_WARP_LB subroutine hydro_integrator_paper_uniform_kernel(grid, uold, unew, f, father, nbor, &
+       & head_idx, num_subgrids, ngridmax, &
+       & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, riemann, constant_gravity)
+    type(oct), device :: grid(*)
+    integer, device :: father(*), nbor(1:subgridsize,*)
+    real(dp), device :: constant_gravity(3), f(1:twotondim,1:ndim,*)
+    real(dp), device :: uold(1:twotondim,1:nvar,*), unew(1:twotondim,1:nvar,*)
+    real(dp), device :: gamma_rad(1:nener+1)
+    integer, value :: head_idx, num_subgrids, ngridmax, slope, riemann
+    real(dp), value :: gamma, smallr, smallc2, dt, dx, smax_cap
+
+    call paper_warp_sweep(grid, uold, unew, f, father, nbor, head_idx, num_subgrids, ngridmax, &
+         & .false., .false., gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, riemann, constant_gravity)
+  end subroutine hydro_integrator_paper_uniform_kernel
+
+  attributes(global) PAPER_WARP_LB subroutine hydro_integrator_paper_warp_kernel(grid, uold, unew, f, father, nbor, &
+       & head_idx, num_subgrids, ngridmax, skip_refined, reflux, &
+       & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, riemann, constant_gravity)
+    type(oct), device :: grid(*)
+    integer, device :: father(*), nbor(1:subgridsize,*)
+    real(dp), device :: constant_gravity(3), f(1:twotondim,1:ndim,*)
+    real(dp), device :: uold(1:twotondim,1:nvar,*), unew(1:twotondim,1:nvar,*)
+    real(dp), device :: gamma_rad(1:nener+1)
+    integer, value :: head_idx, num_subgrids, ngridmax, slope, riemann
+    logical, value :: skip_refined, reflux
+    real(dp), value :: gamma, smallr, smallc2, dt, dx, smax_cap
+
+    call paper_warp_sweep(grid, uold, unew, f, father, nbor, head_idx, num_subgrids, ngridmax, &
+         & skip_refined, reflux, gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, riemann, constant_gravity)
+  end subroutine hydro_integrator_paper_warp_kernel
+#endif
 #endif
   ! =========================================================================
 

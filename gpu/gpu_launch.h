@@ -364,14 +364,28 @@
 #define HYDRO_MINB 1
 #define HYDRO_PAIR_THREADS 640
 #define HYDRO_PAIR_MINB 1
+#elif !(defined(PAPER) && !defined(MHD) && (NSUBGRID == 8 || NSUBGRID == 16))
+#error "Unsupported CUDA NSUBGRID: use 1/2 for MHD, 1/2/4 for hydro, or 8/16 with PAPER"
+#endif
+
+#ifdef PAPER
+#if defined(GPU_SM) && GPU_SM == 100 && NSUBGRID >= 8
+#define PAPER_WARP_TILE 16
+#if NSUBGRID == 16 && (!defined(NPRE) || NPRE == 8)
+#define PAPER_WARP_LB launch_bounds(320,1)
 #else
-#error "gpu_launch.h: CUDA builds support NSUBGRID=1, 2 or 4, and 1 or 2 with MHD"
+#define PAPER_WARP_LB launch_bounds(320,2)
+#endif
+#else
+#define PAPER_WARP_TILE 8
+#define PAPER_WARP_LB
+#endif
 #endif
 
 ! NVHPC applies a kernel's launch_bounds to every kernel that follows it in the module, so a kernel
 ! with _MINB 0 keeps the bound of the bounded kernel before it, if any: the double precision UCT face
 ! kernel at NSUBGRID=2 that of the fused integrator, which must admit its launch size.
-#if HYDRO_MINB > 0
+#if defined(HYDRO_MINB) && HYDRO_MINB > 0
 #define HYDRO_LB launch_bounds(HYDRO_THREADS,HYDRO_MINB)
 #else
 #define HYDRO_LB
