@@ -3259,7 +3259,9 @@ contains
 #endif
     end do
 
+#if !defined(HYDRO_PAIR) || NSUBGRID != 4
     call syncthreads()
+#endif
 
   end subroutine trace_3d
   ! =========================================================================
@@ -3621,6 +3623,10 @@ contains
     integer, value :: riemann
     integer, value :: thread_idx
     integer :: work_idx, interface_array_size, i, j, k
+#if defined(HYDRO_PAIR) && NSUBGRID == 4
+    integer :: lane
+    integer, parameter :: ncolumn = (nsubgrid+1)*(2*nsubgrid)**2
+#endif
     type(primitive_t) :: left_interface, right_interface
     type(conserved_t) :: flux
     integer :: riemann_local
@@ -3640,7 +3646,20 @@ contains
 
     interface_array_size = (2*nsubgrid+1) * (2*nsubgrid)**2
 
+#if defined(HYDRO_PAIR) && NSUBGRID == 4
+    ! Column warps own both states on even z faces. Solve these while the side
+    ! warps finish tracing, then synchronize before reading other threads' states.
+    do lane = thread_idx - blockDim%x, 3*interface_array_size - ncolumn - 1, blockDim%x
+       if (lane < 0) then
+          if (thread_idx >= ncolumn) cycle
+          work_idx = 2*interface_array_size + thread_idx
+       else
+          if (lane < blockDim%x) call syncthreads()
+          work_idx = lane
+       end if
+#else
     do work_idx = thread_idx, interface_array_size * 3 - 1, blockDim%x
+#endif
        if (work_idx < interface_array_size) then ! Compute fluxes across the x interfaces
           ! Compute the indices in the interface state arrays
           call index_1Dto3D(work_idx, 2*nsubgrid+1, 2*nsubgrid, i, j, k)
@@ -3718,6 +3737,9 @@ contains
        else ! Compute fluxes across the z interfaces
           ! Compute the indices in the interface state arrays
           call index_1Dto3D(work_idx - 2*interface_array_size, 2*nsubgrid, 2*nsubgrid, i, j, k)
+#if defined(HYDRO_PAIR) && NSUBGRID == 4
+          k = 2*k + merge(0, 1, lane < 0)
+#endif
 
           ! Gather the interface states
           left_interface%density    = left_interfaces_z%density(i,j,k)
