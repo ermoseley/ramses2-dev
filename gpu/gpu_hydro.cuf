@@ -723,6 +723,7 @@ contains
     Byc_zp = 0.5_dp*(bf%by(i,j,k+1) + bf%by(i,j+1,k+1))
 #endif
 
+#ifndef HYDRO_PAIR
     if (slope == 3) then
        ! Unsplit limiter on the 3x3x3 stencil
        call slope_unsplit3d(local_subgrid%density,    i, j, k, slopes_x%density,    slopes_y%density,    slopes_z%density)
@@ -732,6 +733,7 @@ contains
        call slope_unsplit3d(local_subgrid%pressure,   i, j, k, slopes_x%pressure,   slopes_y%pressure,   slopes_z%pressure)
        call normal_bound(local_subgrid, i, j, k, slopes_x%velocity_x, slopes_y%velocity_y, slopes_z%velocity_z)
     else
+#endif
        rinv = 1.0_dp/cell%density
        slopes_x%density    = 0.5_dp * slope_moncen(local_subgrid%density   (i - 1, j, k), cell%density,    local_subgrid%density   (i + 1, j, k), slope)
        slopes_x%velocity_x = 0.5_dp * slope_velocity(local_subgrid%velocity_x(i - 1, j, k), cell%velocity_x, local_subgrid%velocity_x(i + 1, j, k), &
@@ -753,7 +755,9 @@ contains
        slopes_z%velocity_z = 0.5_dp * slope_velocity(local_subgrid%velocity_z(i, j, k - 1), cell%velocity_z, local_subgrid%velocity_z(i, j, k + 1), &
             & local_subgrid%density(i, j, k - 1)*rinv, local_subgrid%density(i, j, k + 1)*rinv, slope)
        slopes_z%pressure   = 0.5_dp * slope_moncen(local_subgrid%pressure  (i, j, k - 1), cell%pressure,   local_subgrid%pressure  (i, j, k + 1), slope)
+#ifndef HYDRO_PAIR
     end if
+#endif
 #ifdef MHD
     ! Transverse B slopes; normal-B slopes unused (face-predicted).
     ! slope_type=3 is refused under MHD (read_params).
@@ -2393,7 +2397,7 @@ contains
     real(kind=dp), device :: gamma_rad(1:nener+1)
     integer, value :: slope
 #ifdef HYDRO_PAIR
-    logical, value :: pair ! slope_type=3, by pairs of cells
+    logical, value :: pair ! Use the paired unsplit limiter for slope_type=3
 #endif
 
     type(subgrid_3x2x2cell_primitive) :: left_interfaces_x, right_interfaces_x
@@ -2472,8 +2476,8 @@ contains
     smallp = smallr * smallc2
 
 #ifdef HYDRO_PAIR
-    if (pair) then
-       ! Each thread traces the cells (i,j,k) and (i,j,k+1), whose 3x3x3 stencils share the planes
+    if (pair .or. nsubgrid == 4) then
+       ! Each thread traces the cells (i,j,k) and (i,j,k+1) from the same four planes
        ! k-1..k+2. The same cells as the loop below, each once: the columns k = 1..work_size over
        ! the interior (i,j), then the x and the y face layers in pairs k = 2..work_size-1.
        ncolumn = ncell**2*(ncell/2+1)
@@ -2490,21 +2494,26 @@ contains
                 i = mod(face_work, ncell) + 2; j = 1 + (work_size-1)*mod(face_work/ncell, 2)
              endif
           endif
-          call slope_unsplit3d_pair(local_subgrid%density,    i, j, k, slopes_x%density,    slopes_y%density,    slopes_z%density, &
-               & slopes_x2%density,    slopes_y2%density,    slopes_z2%density)
-          call slope_unsplit3d_pair(local_subgrid%velocity_x, i, j, k, slopes_x%velocity_x, slopes_y%velocity_x, slopes_z%velocity_x, &
-               & slopes_x2%velocity_x, slopes_y2%velocity_x, slopes_z2%velocity_x)
-          call slope_unsplit3d_pair(local_subgrid%velocity_y, i, j, k, slopes_x%velocity_y, slopes_y%velocity_y, slopes_z%velocity_y, &
-               & slopes_x2%velocity_y, slopes_y2%velocity_y, slopes_z2%velocity_y)
-          call slope_unsplit3d_pair(local_subgrid%velocity_z, i, j, k, slopes_x%velocity_z, slopes_y%velocity_z, slopes_z%velocity_z, &
-               & slopes_x2%velocity_z, slopes_y2%velocity_z, slopes_z2%velocity_z)
-          call slope_unsplit3d_pair(local_subgrid%pressure,   i, j, k, slopes_x%pressure,   slopes_y%pressure,   slopes_z%pressure, &
-               & slopes_x2%pressure,   slopes_y2%pressure,   slopes_z2%pressure)
-          call normal_bound(local_subgrid, i, j, k,   slopes_x%velocity_x,  slopes_y%velocity_y,  slopes_z%velocity_z)
-          call normal_bound(local_subgrid, i, j, k+1, slopes_x2%velocity_x, slopes_y2%velocity_y, slopes_z2%velocity_z)
+          if (pair) then
+             call slope_unsplit3d_pair(local_subgrid%density,    i, j, k, slopes_x%density,    slopes_y%density,    slopes_z%density, &
+                  & slopes_x2%density,    slopes_y2%density,    slopes_z2%density)
+             call slope_unsplit3d_pair(local_subgrid%velocity_x, i, j, k, slopes_x%velocity_x, slopes_y%velocity_x, slopes_z%velocity_x, &
+                  & slopes_x2%velocity_x, slopes_y2%velocity_x, slopes_z2%velocity_x)
+             call slope_unsplit3d_pair(local_subgrid%velocity_y, i, j, k, slopes_x%velocity_y, slopes_y%velocity_y, slopes_z%velocity_y, &
+                  & slopes_x2%velocity_y, slopes_y2%velocity_y, slopes_z2%velocity_y)
+             call slope_unsplit3d_pair(local_subgrid%velocity_z, i, j, k, slopes_x%velocity_z, slopes_y%velocity_z, slopes_z%velocity_z, &
+                  & slopes_x2%velocity_z, slopes_y2%velocity_z, slopes_z2%velocity_z)
+             call slope_unsplit3d_pair(local_subgrid%pressure,   i, j, k, slopes_x%pressure,   slopes_y%pressure,   slopes_z%pressure, &
+                  & slopes_x2%pressure,   slopes_y2%pressure,   slopes_z2%pressure)
+             call normal_bound(local_subgrid, i, j, k,   slopes_x%velocity_x,  slopes_y%velocity_y,  slopes_z%velocity_z)
+             call normal_bound(local_subgrid, i, j, k+1, slopes_x2%velocity_x, slopes_y2%velocity_y, slopes_z2%velocity_z)
+          else
+             call compute_tvd_slopes(local_subgrid, i, j, k,   slope, slopes_x,  slopes_y,  slopes_z)
+          end if
           call trace_hydro_cell(local_subgrid, i, j, k, slopes_x, slopes_y, slopes_z, &
                & left_interfaces_x, right_interfaces_x, left_interfaces_y, right_interfaces_y, &
                & left_interfaces_z, right_interfaces_z, gamma, smallr, smallp, dtdx)
+          if (.not. pair) call compute_tvd_slopes(local_subgrid, i, j, k+1, slope, slopes_x2, slopes_y2, slopes_z2)
           call trace_hydro_cell(local_subgrid, i, j, k+1, slopes_x2, slopes_y2, slopes_z2, &
                & left_interfaces_x, right_interfaces_x, left_interfaces_y, right_interfaces_y, &
                & left_interfaces_z, right_interfaces_z, gamma, smallr, smallp, dtdx)
