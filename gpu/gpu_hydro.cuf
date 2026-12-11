@@ -2506,14 +2506,17 @@ contains
              call slope_unsplit3d_pair(local_subgrid%pressure,   i, j, k, slopes_x%pressure,   slopes_y%pressure,   slopes_z%pressure, &
                   & slopes_x2%pressure,   slopes_y2%pressure,   slopes_z2%pressure)
              call normal_bound(local_subgrid, i, j, k,   slopes_x%velocity_x,  slopes_y%velocity_y,  slopes_z%velocity_z)
-             call normal_bound(local_subgrid, i, j, k+1, slopes_x2%velocity_x, slopes_y2%velocity_y, slopes_z2%velocity_z)
           else
              call compute_tvd_slopes(local_subgrid, i, j, k,   slope, slopes_x,  slopes_y,  slopes_z)
           end if
           call trace_hydro_cell(local_subgrid, i, j, k, slopes_x, slopes_y, slopes_z, &
                & left_interfaces_x, right_interfaces_x, left_interfaces_y, right_interfaces_y, &
                & left_interfaces_z, right_interfaces_z, gamma, smallr, smallp, dtdx)
-          if (.not. pair) call compute_tvd_slopes(local_subgrid, i, j, k+1, slope, slopes_x2, slopes_y2, slopes_z2)
+          if (pair) then
+             call normal_bound(local_subgrid, i, j, k+1, slopes_x2%velocity_x, slopes_y2%velocity_y, slopes_z2%velocity_z)
+          else
+             call compute_tvd_slopes(local_subgrid, i, j, k+1, slope, slopes_x2, slopes_y2, slopes_z2)
+          end if
           call trace_hydro_cell(local_subgrid, i, j, k+1, slopes_x2, slopes_y2, slopes_z2, &
                & left_interfaces_x, right_interfaces_x, left_interfaces_y, right_interfaces_y, &
                & left_interfaces_z, right_interfaces_z, gamma, smallr, smallp, dtdx)
