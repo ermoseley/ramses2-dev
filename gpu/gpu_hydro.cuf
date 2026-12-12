@@ -308,6 +308,20 @@ module hydro_device
      type(subgrid_2x2x3cell_primitive)  :: left_interfaces_z, right_interfaces_z
   end type hydro_smem_t
 #endif
+#ifdef HYDRO_COLUMNS
+  integer, parameter :: column_threads = COLUMN_THREADS, column_minb = COLUMN_MINB
+  integer, parameter :: column_length = 8, column_width = 2*nsubgrid
+  ! A plane has two ghost cells on each side. Preserve the conservative
+  ! values until the update, and reuse each left face for its flux.
+  type column_smem_t
+     integer :: oct(0:nsubgridp2sq-1,0:column_length*nsubgrid+1)
+     type(primitive_t) :: q(-2:column_width+1,-2:column_width+1,0:3)
+     real(dp) :: xl(5,0:column_width,0:column_width-1,0:2), xr(5,0:column_width,0:column_width-1,0:1)
+     real(dp) :: yl(5,0:column_width-1,0:column_width,0:2), yr(5,0:column_width-1,0:column_width,0:1)
+     real(dp) :: fz(5,0:column_width-1,0:column_width-1,0:2)
+     real(dp) :: u(5,0:column_width-1,0:column_width-1,0:4)
+  end type column_smem_t
+#endif
   real(kind=dp), device :: switch_llf_dmin_d
   real(kind=dp), device :: switch_llf_pmin_d
 #ifdef MHD
@@ -509,6 +523,50 @@ contains
     slope_velocity = momentum_slope(slope_moncen(left, middle, right, slope), left, middle, right, 2.0_dp*wl, 2.0_dp*wr)
   end function slope_velocity
 
+#ifdef HYDRO_PAIR
+  ! The subgrid and column kernels share the same gas slopes. Magnetic
+  ! fields and additional pressures have separate slopes.
+  attributes(device) function hydro_cell(q, i, j, k) result(cell)
+    type(subgrid_6x6x6cell_primitive), intent(in) :: q
+    integer, value :: i, j, k
+    type(primitive_t) :: cell
+
+    cell%density    = q%density(i,j,k)
+    cell%velocity_x = q%velocity_x(i,j,k)
+    cell%velocity_y = q%velocity_y(i,j,k)
+    cell%velocity_z = q%velocity_z(i,j,k)
+    cell%pressure   = q%pressure(i,j,k)
+  end function hydro_cell
+
+  attributes(device) function hydro_slope(l, q, r, axis, slope, rinv) result(dq)
+    type(primitive_t), intent(in) :: l, q, r
+    integer, value :: axis, slope
+    real(kind=dp), value :: rinv
+    type(primitive_t) :: dq
+    real(kind=dp) :: wl, wr
+
+    wl = l%density*rinv
+    wr = r%density*rinv
+    dq%density = 0.5_dp*slope_moncen(l%density, q%density, r%density, slope)
+    dq%pressure = 0.5_dp*slope_moncen(l%pressure, q%pressure, r%pressure, slope)
+    if (axis == 1) then
+       dq%velocity_x = 0.5_dp*slope_velocity(l%velocity_x, q%velocity_x, r%velocity_x, wl, wr, slope)
+    else
+       dq%velocity_x = 0.5_dp*slope_moncen(l%velocity_x, q%velocity_x, r%velocity_x, slope)
+    end if
+    if (axis == 2) then
+       dq%velocity_y = 0.5_dp*slope_velocity(l%velocity_y, q%velocity_y, r%velocity_y, wl, wr, slope)
+    else
+       dq%velocity_y = 0.5_dp*slope_moncen(l%velocity_y, q%velocity_y, r%velocity_y, slope)
+    end if
+    if (axis == 3) then
+       dq%velocity_z = 0.5_dp*slope_velocity(l%velocity_z, q%velocity_z, r%velocity_z, wl, wr, slope)
+    else
+       dq%velocity_z = 0.5_dp*slope_moncen(l%velocity_z, q%velocity_z, r%velocity_z, slope)
+    end if
+  end function hydro_slope
+
+#endif
   !> Limit the slopes (half*dq) of the normal velocity in x, y and z by the momentum of the
   !> neighbors, as uslope on the CPU.
   attributes(device) subroutine normal_bound(local_subgrid, i, j, k, sx, sy, sz)
@@ -698,12 +756,14 @@ contains
     real(kind=dp) :: Bxc_zm, Bxc_zp, Byc_zm, Byc_zp
 #endif
 
+#ifndef HYDRO_PAIR
     ! Cell centered (middle) values
     cell%density    = local_subgrid%density   (i, j, k)
     cell%velocity_x = local_subgrid%velocity_x(i, j, k)
     cell%velocity_y = local_subgrid%velocity_y(i, j, k)
     cell%velocity_z = local_subgrid%velocity_z(i, j, k)
     cell%pressure   = local_subgrid%pressure  (i, j, k)
+#endif
 #ifdef MHD
     ! Cell-centred B from face-B buffer.
     Bxc    = 0.5_dp*(bf%bx(i  ,j,k) + bf%bx(i+1,j  ,k))
@@ -723,8 +783,14 @@ contains
     Byc_zp = 0.5_dp*(bf%by(i,j,k+1) + bf%by(i,j+1,k+1))
 #endif
 
-    ! With HYDRO_PAIR, gpu_godunov sends slope_type=3 to the paired limiter in trace_3d.
-#ifndef HYDRO_PAIR
+#ifdef HYDRO_PAIR
+    ! Slope type 3 uses the paired stencil in trace_3d.
+    cell = hydro_cell(local_subgrid,i,j,k)
+    rinv = 1.0_dp/cell%density
+    slopes_x = hydro_slope(hydro_cell(local_subgrid,i-1,j,k), cell, hydro_cell(local_subgrid,i+1,j,k), 1, slope, rinv)
+    slopes_y = hydro_slope(hydro_cell(local_subgrid,i,j-1,k), cell, hydro_cell(local_subgrid,i,j+1,k), 2, slope, rinv)
+    slopes_z = hydro_slope(hydro_cell(local_subgrid,i,j,k-1), cell, hydro_cell(local_subgrid,i,j,k+1), 3, slope, rinv)
+#else
     if (slope == 3) then
        ! Unsplit limiter on the 3x3x3 stencil
        call slope_unsplit3d(local_subgrid%density,    i, j, k, slopes_x%density,    slopes_y%density,    slopes_z%density)
@@ -734,7 +800,6 @@ contains
        call slope_unsplit3d(local_subgrid%pressure,   i, j, k, slopes_x%pressure,   slopes_y%pressure,   slopes_z%pressure)
        call normal_bound(local_subgrid, i, j, k, slopes_x%velocity_x, slopes_y%velocity_y, slopes_z%velocity_z)
     else
-#endif
        rinv = 1.0_dp/cell%density
        slopes_x%density    = 0.5_dp * slope_moncen(local_subgrid%density   (i - 1, j, k), cell%density,    local_subgrid%density   (i + 1, j, k), slope)
        slopes_x%velocity_x = 0.5_dp * slope_velocity(local_subgrid%velocity_x(i - 1, j, k), cell%velocity_x, local_subgrid%velocity_x(i + 1, j, k), &
@@ -756,7 +821,6 @@ contains
        slopes_z%velocity_z = 0.5_dp * slope_velocity(local_subgrid%velocity_z(i, j, k - 1), cell%velocity_z, local_subgrid%velocity_z(i, j, k + 1), &
             & local_subgrid%density(i, j, k - 1)*rinv, local_subgrid%density(i, j, k + 1)*rinv, slope)
        slopes_z%pressure   = 0.5_dp * slope_moncen(local_subgrid%pressure  (i, j, k - 1), cell%pressure,   local_subgrid%pressure  (i, j, k + 1), slope)
-#ifndef HYDRO_PAIR
     end if
 #endif
 #ifdef MHD
@@ -2187,30 +2251,12 @@ contains
   ! =========================================================================
 
 #ifdef HYDRO_PAIR
-  ! The part of trace_3d's loop after the slopes, for pure hydro: predictor and interface states
-  ! of cell (i,j,k). Keep in step with the loop body of trace_3d.
-  attributes(device) subroutine trace_hydro_cell(local_subgrid, i, j, k, slopes_x, slopes_y, slopes_z, &
-       & left_interfaces_x, right_interfaces_x,left_interfaces_y, right_interfaces_y, &
-       & left_interfaces_z, right_interfaces_z, gamma, smallr, smallp, dtdx)
-    type(subgrid_6x6x6cell_primitive), intent(in) :: local_subgrid
-    integer, value :: i, j, k
+  attributes(device) subroutine predict_hydro_cell(cell, slopes_x, slopes_y, slopes_z, gamma, dtdx)
+    type(primitive_t), intent(inout) :: cell
     type(primitive_t), intent(in) :: slopes_x, slopes_y, slopes_z
-    type(subgrid_3x2x2cell_primitive) :: left_interfaces_x, right_interfaces_x
-    type(subgrid_2x3x2cell_primitive) :: left_interfaces_y, right_interfaces_y
-    type(subgrid_2x2x3cell_primitive) :: left_interfaces_z, right_interfaces_z
-    real(kind=dp), value :: gamma, smallr, smallp, dtdx
-    type(primitive_t) :: cell, source_term
+    real(kind=dp), value :: gamma, dtdx
+    type(primitive_t) :: source_term
     real(kind=dp) :: inv_density
-    integer :: work_size
-
-    work_size = 2*nsubgrid+2
-
-    ! Cell centered values
-    cell%density    = local_subgrid%density   (i, j, k)
-    cell%velocity_x = local_subgrid%velocity_x(i, j, k)
-    cell%velocity_y = local_subgrid%velocity_y(i, j, k)
-    cell%velocity_z = local_subgrid%velocity_z(i, j, k)
-    cell%pressure   = local_subgrid%pressure  (i, j, k)
 
     ! Source terms
     inv_density = 1.0_dp / cell%density
@@ -2241,116 +2287,104 @@ contains
     cell%velocity_y = cell%velocity_y + dtdx * source_term%velocity_y
     cell%velocity_z = cell%velocity_z + dtdx * source_term%velocity_z
     cell%pressure   = cell%pressure   + dtdx * source_term%pressure
+  end subroutine predict_hydro_cell
+
+  attributes(device) function hydro_face(q, pred, dq, side, smallr, smallp) result(face)
+    type(primitive_t), intent(in) :: q, pred, dq
+    real(kind=dp), value :: side, smallr, smallp
+    type(primitive_t) :: face
+
+    face%density    = pred%density    + side*dq%density
+    face%velocity_x = pred%velocity_x + side*dq%velocity_x
+    face%velocity_y = pred%velocity_y + side*dq%velocity_y
+    face%velocity_z = pred%velocity_z + side*dq%velocity_z
+    face%pressure   = pred%pressure   + side*dq%pressure
+    if (face%density < smallr) face = q
+    if (face%pressure < smallp) face%pressure = q%pressure
+  end function hydro_face
+
+  ! The part of trace_3d's loop after the slopes, for pure hydro: predictor and interface states
+  ! of cell (i,j,k). Keep in step with the loop body of trace_3d.
+  attributes(device) subroutine trace_hydro_cell(local_subgrid, i, j, k, slopes_x, slopes_y, slopes_z, &
+       & left_interfaces_x, right_interfaces_x,left_interfaces_y, right_interfaces_y, &
+       & left_interfaces_z, right_interfaces_z, gamma, smallr, smallp, dtdx)
+    type(subgrid_6x6x6cell_primitive), intent(in) :: local_subgrid
+    integer, value :: i, j, k
+    type(primitive_t), intent(in) :: slopes_x, slopes_y, slopes_z
+    type(subgrid_3x2x2cell_primitive) :: left_interfaces_x, right_interfaces_x
+    type(subgrid_2x3x2cell_primitive) :: left_interfaces_y, right_interfaces_y
+    type(subgrid_2x2x3cell_primitive) :: left_interfaces_z, right_interfaces_z
+    real(kind=dp), value :: gamma, smallr, smallp, dtdx
+    type(primitive_t) :: cell, pred, face
+    integer :: work_size
+
+    work_size = 2*nsubgrid+2
+
+    cell = hydro_cell(local_subgrid,i,j,k)
+    pred = cell
+    call predict_hydro_cell(pred, slopes_x, slopes_y, slopes_z, gamma, dtdx)
 
     ! Compute and write out the interface states.  A face whose predicted density falls
     ! below smallr takes the cell's whole state: first order on that face
 
     ! The right state at i-1/2
     if (i > 1 .and. (j > 1 .and. j < work_size) .and. (k > 1 .and. k < work_size)) then
-       right_interfaces_x%density   (i-2, j-2, k-2) = cell%density    - slopes_x%density
-       right_interfaces_x%velocity_x(i-2, j-2, k-2) = cell%velocity_x - slopes_x%velocity_x
-       right_interfaces_x%velocity_y(i-2, j-2, k-2) = cell%velocity_y - slopes_x%velocity_y
-       right_interfaces_x%velocity_z(i-2, j-2, k-2) = cell%velocity_z - slopes_x%velocity_z
-       right_interfaces_x%pressure  (i-2, j-2, k-2) = cell%pressure   - slopes_x%pressure
-       ! Fallback to first order
-       if (right_interfaces_x%density (i-2, j-2, k-2) < smallr) then
-          right_interfaces_x%density   (i-2, j-2, k-2) = local_subgrid%density   (i, j, k)
-          right_interfaces_x%velocity_x(i-2, j-2, k-2) = local_subgrid%velocity_x(i, j, k)
-          right_interfaces_x%velocity_y(i-2, j-2, k-2) = local_subgrid%velocity_y(i, j, k)
-          right_interfaces_x%velocity_z(i-2, j-2, k-2) = local_subgrid%velocity_z(i, j, k)
-          right_interfaces_x%pressure  (i-2, j-2, k-2) = local_subgrid%pressure  (i, j, k)
-       end if
-       if (right_interfaces_x%pressure(i-2, j-2, k-2) < smallp) right_interfaces_x%pressure(i-2, j-2, k-2) = local_subgrid%pressure(i, j, k)
+       face = hydro_face(cell, pred, slopes_x, -1.0_dp, smallr, smallp)
+       right_interfaces_x%density   (i-2, j-2, k-2) = face%density
+       right_interfaces_x%velocity_x(i-2, j-2, k-2) = face%velocity_x
+       right_interfaces_x%velocity_y(i-2, j-2, k-2) = face%velocity_y
+       right_interfaces_x%velocity_z(i-2, j-2, k-2) = face%velocity_z
+       right_interfaces_x%pressure  (i-2, j-2, k-2) = face%pressure
     end if
 
     ! The left state at i+1/2
     if (i < work_size .and. (j > 1 .and. j < work_size) .and. (k > 1 .and. k < work_size)) then
-       left_interfaces_x%density   (i-1, j-2, k-2) = cell%density    + slopes_x%density
-       left_interfaces_x%velocity_x(i-1, j-2, k-2) = cell%velocity_x + slopes_x%velocity_x
-       left_interfaces_x%velocity_y(i-1, j-2, k-2) = cell%velocity_y + slopes_x%velocity_y
-       left_interfaces_x%velocity_z(i-1, j-2, k-2) = cell%velocity_z + slopes_x%velocity_z
-       left_interfaces_x%pressure  (i-1, j-2, k-2) = cell%pressure   + slopes_x%pressure
-       ! Fallback to first order
-       if (left_interfaces_x%density (i-1, j-2, k-2) < smallr) then
-          left_interfaces_x%density   (i-1, j-2, k-2) = local_subgrid%density   (i, j, k)
-          left_interfaces_x%velocity_x(i-1, j-2, k-2) = local_subgrid%velocity_x(i, j, k)
-          left_interfaces_x%velocity_y(i-1, j-2, k-2) = local_subgrid%velocity_y(i, j, k)
-          left_interfaces_x%velocity_z(i-1, j-2, k-2) = local_subgrid%velocity_z(i, j, k)
-          left_interfaces_x%pressure  (i-1, j-2, k-2) = local_subgrid%pressure  (i, j, k)
-       end if
-       if (left_interfaces_x%pressure(i-1, j-2, k-2) < smallp) left_interfaces_x%pressure(i-1, j-2, k-2) = local_subgrid%pressure(i, j, k)
+       face = hydro_face(cell, pred, slopes_x, 1.0_dp, smallr, smallp)
+       left_interfaces_x%density   (i-1, j-2, k-2) = face%density
+       left_interfaces_x%velocity_x(i-1, j-2, k-2) = face%velocity_x
+       left_interfaces_x%velocity_y(i-1, j-2, k-2) = face%velocity_y
+       left_interfaces_x%velocity_z(i-1, j-2, k-2) = face%velocity_z
+       left_interfaces_x%pressure  (i-1, j-2, k-2) = face%pressure
     end if
 
     ! The right state at j-1/2
     if ((i > 1 .and. i < work_size) .and. j > 1 .and. (k > 1 .and. k < work_size)) then
-       right_interfaces_y%density   (i-2, j-2, k-2) = cell%density    - slopes_y%density
-       right_interfaces_y%velocity_x(i-2, j-2, k-2) = cell%velocity_x - slopes_y%velocity_x
-       right_interfaces_y%velocity_y(i-2, j-2, k-2) = cell%velocity_y - slopes_y%velocity_y
-       right_interfaces_y%velocity_z(i-2, j-2, k-2) = cell%velocity_z - slopes_y%velocity_z
-       right_interfaces_y%pressure  (i-2, j-2, k-2) = cell%pressure   - slopes_y%pressure
-       ! Fallback to first order
-       if (right_interfaces_y%density (i-2, j-2, k-2) < smallr) then
-          right_interfaces_y%density   (i-2, j-2, k-2) = local_subgrid%density   (i, j, k)
-          right_interfaces_y%velocity_x(i-2, j-2, k-2) = local_subgrid%velocity_x(i, j, k)
-          right_interfaces_y%velocity_y(i-2, j-2, k-2) = local_subgrid%velocity_y(i, j, k)
-          right_interfaces_y%velocity_z(i-2, j-2, k-2) = local_subgrid%velocity_z(i, j, k)
-          right_interfaces_y%pressure  (i-2, j-2, k-2) = local_subgrid%pressure  (i, j, k)
-       end if
-       if (right_interfaces_y%pressure(i-2, j-2, k-2) < smallp) right_interfaces_y%pressure(i-2, j-2, k-2) = local_subgrid%pressure(i, j, k)
+       face = hydro_face(cell, pred, slopes_y, -1.0_dp, smallr, smallp)
+       right_interfaces_y%density   (i-2, j-2, k-2) = face%density
+       right_interfaces_y%velocity_x(i-2, j-2, k-2) = face%velocity_x
+       right_interfaces_y%velocity_y(i-2, j-2, k-2) = face%velocity_y
+       right_interfaces_y%velocity_z(i-2, j-2, k-2) = face%velocity_z
+       right_interfaces_y%pressure  (i-2, j-2, k-2) = face%pressure
     end if
 
     ! The left state at j+1/2
     if ((i > 1 .and. i < work_size) .and. j < work_size .and. (k > 1 .and. k < work_size)) then
-       left_interfaces_y%density   (i-2, j-1, k-2) = cell%density    + slopes_y%density
-       left_interfaces_y%velocity_x(i-2, j-1, k-2) = cell%velocity_x + slopes_y%velocity_x
-       left_interfaces_y%velocity_y(i-2, j-1, k-2) = cell%velocity_y + slopes_y%velocity_y
-       left_interfaces_y%velocity_z(i-2, j-1, k-2) = cell%velocity_z + slopes_y%velocity_z
-       left_interfaces_y%pressure  (i-2, j-1, k-2) = cell%pressure   + slopes_y%pressure
-       ! Fallback to first order
-       if (left_interfaces_y%density (i-2, j-1, k-2) < smallr) then
-          left_interfaces_y%density   (i-2, j-1, k-2) = local_subgrid%density   (i, j, k)
-          left_interfaces_y%velocity_x(i-2, j-1, k-2) = local_subgrid%velocity_x(i, j, k)
-          left_interfaces_y%velocity_y(i-2, j-1, k-2) = local_subgrid%velocity_y(i, j, k)
-          left_interfaces_y%velocity_z(i-2, j-1, k-2) = local_subgrid%velocity_z(i, j, k)
-          left_interfaces_y%pressure  (i-2, j-1, k-2) = local_subgrid%pressure  (i, j, k)
-       end if
-       if (left_interfaces_y%pressure(i-2, j-1, k-2) < smallp) left_interfaces_y%pressure(i-2, j-1, k-2) = local_subgrid%pressure(i, j, k)
+       face = hydro_face(cell, pred, slopes_y, 1.0_dp, smallr, smallp)
+       left_interfaces_y%density   (i-2, j-1, k-2) = face%density
+       left_interfaces_y%velocity_x(i-2, j-1, k-2) = face%velocity_x
+       left_interfaces_y%velocity_y(i-2, j-1, k-2) = face%velocity_y
+       left_interfaces_y%velocity_z(i-2, j-1, k-2) = face%velocity_z
+       left_interfaces_y%pressure  (i-2, j-1, k-2) = face%pressure
     end if
 
     ! The right state at k-1/2
     if ((i > 1 .and. i < work_size) .and. (j > 1 .and. j < work_size) .and. k > 1) then
-       right_interfaces_z%density   (i-2, j-2, k-2) = cell%density    - slopes_z%density
-       right_interfaces_z%velocity_x(i-2, j-2, k-2) = cell%velocity_x - slopes_z%velocity_x
-       right_interfaces_z%velocity_y(i-2, j-2, k-2) = cell%velocity_y - slopes_z%velocity_y
-       right_interfaces_z%velocity_z(i-2, j-2, k-2) = cell%velocity_z - slopes_z%velocity_z
-       right_interfaces_z%pressure  (i-2, j-2, k-2) = cell%pressure   - slopes_z%pressure
-       ! Fallback to first order
-       if (right_interfaces_z%density (i-2, j-2, k-2) < smallr) then
-          right_interfaces_z%density   (i-2, j-2, k-2) = local_subgrid%density   (i, j, k)
-          right_interfaces_z%velocity_x(i-2, j-2, k-2) = local_subgrid%velocity_x(i, j, k)
-          right_interfaces_z%velocity_y(i-2, j-2, k-2) = local_subgrid%velocity_y(i, j, k)
-          right_interfaces_z%velocity_z(i-2, j-2, k-2) = local_subgrid%velocity_z(i, j, k)
-          right_interfaces_z%pressure  (i-2, j-2, k-2) = local_subgrid%pressure  (i, j, k)
-       end if
-       if (right_interfaces_z%pressure(i-2, j-2, k-2) < smallp) right_interfaces_z%pressure(i-2, j-2, k-2) = local_subgrid%pressure(i, j, k)
+       face = hydro_face(cell, pred, slopes_z, -1.0_dp, smallr, smallp)
+       right_interfaces_z%density   (i-2, j-2, k-2) = face%density
+       right_interfaces_z%velocity_x(i-2, j-2, k-2) = face%velocity_x
+       right_interfaces_z%velocity_y(i-2, j-2, k-2) = face%velocity_y
+       right_interfaces_z%velocity_z(i-2, j-2, k-2) = face%velocity_z
+       right_interfaces_z%pressure  (i-2, j-2, k-2) = face%pressure
     end if
 
     ! The left state at k+1/2
     if ((i > 1 .and. i < work_size) .and. (j > 1 .and. j < work_size) .and. k < work_size) then
-       left_interfaces_z%density   (i-2, j-2, k-1) = cell%density    + slopes_z%density
-       left_interfaces_z%velocity_x(i-2, j-2, k-1) = cell%velocity_x + slopes_z%velocity_x
-       left_interfaces_z%velocity_y(i-2, j-2, k-1) = cell%velocity_y + slopes_z%velocity_y
-       left_interfaces_z%velocity_z(i-2, j-2, k-1) = cell%velocity_z + slopes_z%velocity_z
-       left_interfaces_z%pressure  (i-2, j-2, k-1) = cell%pressure   + slopes_z%pressure
-       ! Fallback to first order
-       if (left_interfaces_z%density (i-2, j-2, k-1) < smallr) then
-          left_interfaces_z%density   (i-2, j-2, k-1) = local_subgrid%density   (i, j, k)
-          left_interfaces_z%velocity_x(i-2, j-2, k-1) = local_subgrid%velocity_x(i, j, k)
-          left_interfaces_z%velocity_y(i-2, j-2, k-1) = local_subgrid%velocity_y(i, j, k)
-          left_interfaces_z%velocity_z(i-2, j-2, k-1) = local_subgrid%velocity_z(i, j, k)
-          left_interfaces_z%pressure  (i-2, j-2, k-1) = local_subgrid%pressure  (i, j, k)
-       end if
-       if (left_interfaces_z%pressure(i-2, j-2, k-1) < smallp) left_interfaces_z%pressure(i-2, j-2, k-1) = local_subgrid%pressure(i, j, k)
+       face = hydro_face(cell, pred, slopes_z, 1.0_dp, smallr, smallp)
+       left_interfaces_z%density   (i-2, j-2, k-1) = face%density
+       left_interfaces_z%velocity_x(i-2, j-2, k-1) = face%velocity_x
+       left_interfaces_z%velocity_y(i-2, j-2, k-1) = face%velocity_y
+       left_interfaces_z%velocity_z(i-2, j-2, k-1) = face%velocity_z
+       left_interfaces_z%pressure  (i-2, j-2, k-1) = face%pressure
     end if
   end subroutine trace_hydro_cell
 #endif
@@ -8946,6 +8980,117 @@ contains
   ! Fused MHD Godunov+CT kernel; working buffers live in shared memory.
 
 #ifndef PAPER
+#ifdef HYDRO_COLUMNS
+  ! Join native subgrids until a column boundary, rank boundary or change
+  ! of halo dependence. Interior and frontier lists grow from opposite ends.
+  attributes(global) subroutine list_columns(grid, nbor, interior, first, n, columns, counts)
+    type(oct), device :: grid(*)
+    integer, device :: nbor(subgridsize,*), interior(*), columns(0:column_length,*), counts(0:1)
+    integer, value :: first, n
+    ! Halo octs (1,1,0) and (1,1,nsubgrid+1) mark the two ends in z.
+    integer, parameter :: below = 2+nsubgridp2, above = below+(nsubgrid+1)*nsubgridp2sq
+    integer :: sg, other, k, inner, slot, j, iz
+
+    sg = first + (blockIdx%x-1)*blockDim%x + threadIdx%x-1
+    if (sg >= first+n) return
+    inner = interior(sg)
+    iz = grid((sg-1)*nsubgridtondim+1)%ckey(3)/nsubgrid
+    ! Check the key in both directions. A periodic wrap can occur even
+    ! inside a column when the whole box is shorter than column_length.
+    k = modulo(iz, column_length)
+    if (k > 0) then
+       other = nbor(below,sg)
+       if (other > 0) other = (other-1)/nsubgridtondim+1
+       if (other >= first .and. other < first+n) then
+          if (interior(other) == inner .and. grid((other-1)*nsubgridtondim+1)%ckey(3)/nsubgrid == iz-1) return
+       end if
+    end if
+    slot = atomicadd(counts(inner), 1)
+    slot = merge(slot+1, n-slot, inner == 1)
+    do j = 1, column_length-k
+       columns(j,slot) = sg
+       columns(0,slot) = j
+       if (k+j == column_length) exit
+       sg = nbor(above,sg)
+       if (sg <= 0) exit
+       sg = (sg-1)/nsubgridtondim+1
+       if (sg < first .or. sg >= first+n) exit
+       if (interior(sg) /= inner) exit
+       if (grid((sg-1)*nsubgridtondim+1)%ckey(3)/nsubgrid /= iz+j) exit
+    end do
+  end subroutine list_columns
+
+  attributes(device) function face_values(q) result(v)
+    type(primitive_t), intent(in) :: q
+    real(dp) :: v(5)
+
+    v = [q%density, q%velocity_x, q%velocity_y, q%velocity_z, q%pressure]
+  end function face_values
+
+  ! Rotate the normal velocity into x, then return the flux in mesh order.
+  attributes(device) function column_flux(left, right, axis, gamma, gamma_rad, smallr, smallc2, smax_cap) result(out)
+    real(dp), intent(in) :: left(5), right(5)
+    integer, value :: axis
+    real(dp), value :: gamma, smallr, smallc2, smax_cap
+    real(dp), device :: gamma_rad(1:nener+1)
+    integer :: i, j, k
+    real(dp) :: out(5)
+    type(primitive_t) :: l, r
+    type(conserved_t) :: flux
+
+    i = 1 + axis
+    j = 2 + mod(axis,3)
+    k = 2 + mod(axis+1,3)
+    l = primitive_t(left(1), left(i), left(j), left(k), left(5))
+    r = primitive_t(right(1), right(i), right(j), right(k), right(5))
+    flux = hllc_fluxes(l,r,gamma,gamma_rad,smallr,smallc2,smax_cap)
+    out(1) = flux%density
+    out(i) = flux%momentum_x
+    out(j) = flux%momentum_y
+    out(k) = flux%momentum_z
+    out(5) = flux%energy
+  end function column_flux
+
+  attributes(device) subroutine column_read(s, uold, t, k, u, ind, igrid)
+    type(column_smem_t) :: s
+    real(dp), device :: uold(twotondim,nvar,*)
+    integer, value :: t, k
+    integer :: ind, igrid
+    type(conserved_t) :: u
+
+    ind = 1 + mod(t,4) + 4*mod(k,2)
+    igrid = s%oct(t/4,k/2)
+    u = conserved_t(uold(ind,1,igrid),uold(ind,2,igrid),uold(ind,3,igrid),uold(ind,4,igrid),uold(ind,5,igrid))
+  end subroutine column_read
+
+  attributes(device) subroutine column_load(s, u, ind, igrid, f, gravity, t, k, gamma, smallr, smallc2, dt)
+    type(column_smem_t) :: s
+    real(dp), device :: f(twotondim,ndim,*), gravity(3)
+    integer, value :: t, k
+    real(dp), value :: gamma, smallr, smallc2, dt
+    integer :: i, j, ind, igrid
+    type(conserved_t) :: u
+    type(primitive_t) :: q
+
+    i = 2*mod(t/4,nsubgridp2) + mod(t,2)
+    j = 2*(t/(4*nsubgridp2)) + mod(t/2,2)
+    q = conserved_2_primitive(u, gamma, smallr, smallc2)
+#ifdef GRAV
+    q%velocity_x = q%velocity_x + f(ind,1,igrid)*0.5_dp*dt
+    q%velocity_y = q%velocity_y + f(ind,2,igrid)*0.5_dp*dt
+    q%velocity_z = q%velocity_z + f(ind,3,igrid)*0.5_dp*dt
+#else
+    q%velocity_x = q%velocity_x + gravity(1)*0.5_dp*dt
+    q%velocity_y = q%velocity_y + gravity(2)*0.5_dp*dt
+    q%velocity_z = q%velocity_z + gravity(3)*0.5_dp*dt
+#endif
+    s%q(i-2,j-2,mod(k,4)) = q
+    if (min(i,j) >= 2 .and. max(i,j) < column_width+2) then
+       s%u(:,i-2,j-2,mod(k,5)) = [u%density, u%momentum_x, u%momentum_y, u%momentum_z, u%energy]
+    end if
+  end subroutine column_load
+
+#endif
   ! NVHPC applies a kernel's launch_bounds to every kernel that follows it in the module,
   ! so kernels without launch_bounds are defined before every kernel that has them.
 #ifdef HYDRO_PAIR
@@ -9237,6 +9382,143 @@ contains
          & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, slope_mag, riemann, riemann2d, &
          & switch_llf_dmin, switch_llf_pmin, induction, etamag, constant_gravity, smem, .true.)
   end subroutine hydro_integrator_pair_kernel
+#ifdef HYDRO_COLUMNS
+  ! One barrier per plane. The trace writes the left and right states of k.
+  ! The solve overwrites the left states of k-1 with fluxes. The update
+  ! reads those of k-2, when the two z faces are both available.
+  attributes(global) COLUMN_LB subroutine hydro_column_kernel(columns, nbor, uold, unew, f, gravity, &
+       & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope)
+    integer, device :: columns(0:column_length,*), nbor(subgridsize,*)
+    real(dp), device :: uold(twotondim,nvar,*), unew(twotondim,nvar,*), f(twotondim,ndim,*), gravity(3)
+    real(dp), device :: gamma_rad(1:nener+1)
+    real(dp), value :: gamma, smallr, smallc2, dt, dx, smax_cap
+    integer, value :: slope
+    type(column_smem_t), shared :: smem(*)
+    integer, parameter :: n=column_width, cells=n*n, trace=cells+4*n, nload=(n+4)**2
+    integer, parameter :: nface=n*(n+1), first_face=min(trace,column_threads-nface)
+    integer :: t, i, j, k, m, w, nsg, last, sg, ind, igrid, p, side, now, prev, old, xy, z
+    integer :: load, face, cell, row, col, tmp
+    real(dp) :: dtdx, rinv, smallp, du
+    integer :: ivar
+    type(primitive_t) :: q, sx, sy, sz, pred, top, bot, zleft
+    type(conserved_t) :: u
+    integer :: in_cell, in_oct
+
+    t = threadIdx%x-1
+    nsg = columns(0,blockIdx%x)
+    last = n*nsg
+    dtdx = dt/dx
+    smallp = smallr*smallc2
+    associate(s => smem(1))
+    ! Keep the oct indices for the column and one ghost oct at either end.
+    do w = t, (nsubgrid*nsg+2)*nsubgridp2sq-1, blockDim%x
+       z = w/nsubgridp2sq
+       xy = mod(w,nsubgridp2sq)
+       m = min(nsg,max(1,(z-1)/nsubgrid+1))
+       sg = columns(m,blockIdx%x)
+       s%oct(xy,z) = nbor(1+xy+nsubgridp2sq*(z-(m-1)*nsubgrid),sg)
+    end do
+    call syncthreads()
+    do w = t, 3*nload-1, blockDim%x
+       call column_read(s,uold,mod(w,nload),w/nload,u,in_cell,in_oct)
+       call column_load(s,u,in_cell,in_oct,f,gravity,mod(w,nload),w/nload,gamma,smallr,smallc2,dt)
+    end do
+
+    ! The first lanes carry the upper z state to the next plane. The
+    ! four adjacent strips supply one transverse state at each edge.
+    ! Alternate even and odd rows for the 12-wide shared memory stencil.
+    i = mod(t,n)
+    j = 2*mod(t/n,n/2) + t/(cells/2)
+    if (t >= cells .and. t < cells+2*n) then
+       j = i
+       i = merge(-1,n,t < cells+n)
+    else if (t >= cells+2*n .and. t < trace) then
+       j = merge(-1,n,t < cells+3*n)
+    end if
+
+    ! 96 trace threads followed by 64 update threads. The last 144
+    ! threads fetch a plane. Eight strip threads also solve faces when
+    ! there are only 160 threads in the block.
+    load = t - (column_threads-nload)
+    face = t - first_face
+    cell = t - trace
+    if (load >= 0) call column_read(s,uold,load,3,u,in_cell,in_oct)
+    now = 0
+    prev = 2
+    old = 1
+    ! The two lower ghost cells shift the plane indices by two. At k,
+    ! trace reads q(k+1:k+3) while the loader fills q(k+4). The update
+    ! reads u(k) before that slot is reused in the next iteration.
+    do k = -1, last+1
+       call syncthreads()
+       if (load >= 0 .and. k < last) then
+          call column_load(s,u,in_cell,in_oct,f,gravity,load,k+4,gamma,smallr,smallc2,dt)
+          if (k+1 < last) call column_read(s,uold,load,k+5,u,in_cell,in_oct)
+       end if
+       side = mod(k+1,2)
+       if ((t < cells .and. k <= last) .or. (t < trace .and. k >= 0 .and. k < last)) then
+          p = mod(k+2,4)
+          q = s%q(i,j,p)
+          rinv = 1.0_dp/q%density
+          sx = hydro_slope(s%q(i-1,j,p), q, s%q(i+1,j,p), 1, slope, rinv)
+          sy = hydro_slope(s%q(i,j-1,p), q, s%q(i,j+1,p), 2, slope, rinv)
+          sz = hydro_slope(s%q(i,j,mod(k+1,4)), q, s%q(i,j,mod(k+3,4)), 3, slope, rinv)
+          pred = q
+          call predict_hydro_cell(pred, sx, sy, sz, gamma, dtdx)
+          if (k >= 0 .and. k < last) then
+             if (j >= 0 .and. j < n) then
+                if (i >= 0) s%xr(:,i,j,side) = face_values(hydro_face(q,pred,sx,-1.0_dp,smallr,smallp))
+                if (i < n) s%xl(:,i+1,j,now) = face_values(hydro_face(q,pred,sx,1.0_dp,smallr,smallp))
+             end if
+             if (i >= 0 .and. i < n) then
+                if (j >= 0) s%yr(:,i,j,side) = face_values(hydro_face(q,pred,sy,-1.0_dp,smallr,smallp))
+                if (j < n) s%yl(:,i,j+1,now) = face_values(hydro_face(q,pred,sy,1.0_dp,smallr,smallp))
+             end if
+          end if
+          if (t < cells) then
+             top = hydro_face(q,pred,sz,1.0_dp,smallr,smallp)
+             if (k >= 0) then
+                bot = hydro_face(q,pred,sz,-1.0_dp,smallr,smallp)
+                s%fz(:,i,j,now) = column_flux(face_values(zleft),face_values(bot),3, &
+                     & gamma,gamma_rad,smallr,smallc2,smax_cap)
+             end if
+             zleft = top
+          end if
+       end if
+
+       if (k > 0 .and. k <= last .and. face >= 0 .and. face < nface) then
+          col = mod(face,n+1)
+          row = face/(n+1)
+          s%xl(:,col,row,prev) = column_flux(s%xl(:,col,row,prev),s%xr(:,col,row,1-side), &
+               & 1,gamma,gamma_rad,smallr,smallc2,smax_cap)
+          col = mod(face,n)
+          row = face/n
+          s%yl(:,col,row,prev) = column_flux(s%yl(:,col,row,prev),s%yr(:,col,row,1-side), &
+               & 2,gamma,gamma_rad,smallr,smallc2,smax_cap)
+       end if
+
+       if (k >= 2 .and. cell >= 0 .and. cell < cells) then
+          col = mod(cell,n)
+          row = cell/n
+          ind = 1+mod(col,2)+2*mod(row,2)+4*mod(k,2)
+          igrid = s%oct(1+col/2+nsubgridp2*(1+row/2),k/2)
+          do ivar = 1, 5
+             du = (s%xl(ivar,col,row,old) - s%xl(ivar,col+1,row,old))*dtdx
+             du = (s%yl(ivar,col,row,old) - s%yl(ivar,col,row+1,old))*dtdx + du
+             du = (s%fz(ivar,col,row,old) - s%fz(ivar,col,row,prev))*dtdx + du
+             unew(ind,ivar,igrid) = s%u(ivar,col,row,mod(k,5)) + du
+          end do
+       end if
+       tmp = old
+       old = prev
+       prev = now
+       now = tmp
+    end do
+    end associate
+  end subroutine hydro_column_kernel
+#endif
+
+
 #endif
 
 #endif

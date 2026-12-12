@@ -25,10 +25,28 @@
 ! its own kernel, where it is faster: NSUBGRID=4, and NSUBGRID=2 in single precision.
 #if !defined(MHD) && !(NVAR>5) && defined(NSUBGRID) && (NSUBGRID == 4 || (NSUBGRID == 2 && defined(NPRE) && NPRE == 4))
 #define HYDRO_PAIR
+! For eight cells per side the first 96 threads predict the interior and
+! its four edges. The next 64 update the interior. These same threads
+! load 144 cells and solve 72 faces per direction. For each precision
+! the bounds below were measured on both H200 and B200.
+#if defined(HYDRO) && NDIM == 3 && NSUBGRID == 4 && !defined(PAPER)
+#define HYDRO_COLUMNS
+#if NPRE == 4
+#define COLUMN_THREADS 160
+#define COLUMN_MINB 4
+#else
+#define COLUMN_THREADS 192
+#define COLUMN_MINB 2
+#endif
+#if COLUMN_THREADS < 160
+#error "hydro_column_kernel requires at least 96 trace and 64 update threads"
+#endif
+#endif
 #endif
 
 ! Kernels: HYDRO (hydro_integrator_kernel), HYDRO_PAIR (hydro_integrator_pair_kernel, hydro at
-! slope_type=3), UCT_FACE, UCT_GHOST_FACE, UCT_UPDATE and UCT_UPDATE_AMR (uct_*_kernel, uct- solvers),
+! slope_type=3), COLUMN (hydro_column_kernel, uniform hydro), UCT_FACE, UCT_GHOST_FACE,
+! UCT_UPDATE and UCT_UPDATE_AMR (uct_*_kernel, uct- solvers),
 ! NIMHD_DT and NIMHD_STAGE (nimhd_*_kernel, nimhd_solver sts and explicit). The non-ideal MHD values
 ! are the same on every GPU; NIMHD_DT_MINB stays 0, because nimhd_dt_kernel is defined before
 ! kernels without a bound (see below), and NIMHD_STAGE_MINB must be positive.
@@ -381,6 +399,13 @@
 #define HYDRO_PAIR_LB launch_bounds(HYDRO_PAIR_THREADS,HYDRO_PAIR_MINB)
 #else
 #define HYDRO_PAIR_LB
+#endif
+#endif
+#ifdef HYDRO_COLUMNS
+#if COLUMN_MINB > 0
+#define COLUMN_LB launch_bounds(COLUMN_THREADS,COLUMN_MINB)
+#else
+#define COLUMN_LB
 #endif
 #endif
 #ifdef MHD

@@ -235,13 +235,17 @@ module gpu_runner
 
   !> On several ranks, the subgrids of a uniform grid: first the godunov_ninterior interior subgrids, whose
   !> stencil holds only owned octs, then the frontier subgrids, whose stencil reads copies. The interior ones
-  !> are integrated on godunov_stream while the copies are updated.
+  !> are integrated on godunov_stream while the copies are updated. For columns the two
+  !> lists grow from opposite ends so the same allocation covers any rank boundary.
   integer(kind=4), device, allocatable, dimension(:) :: godunov_list
   integer(kind=4) :: godunov_ninterior = 0
   integer(kind=cuda_stream_kind) :: godunov_stream = 0
   type(cudaEvent) :: godunov_ready, godunov_done
   !> List argument of a launch over a whole level, which does not read it.
   integer(kind=4), device :: no_list(1)
+#ifdef HYDRO_COLUMNS
+  integer :: ncolumns(0:1) = 0  ! frontier, interior
+#endif
 
 contains
 
@@ -974,6 +978,9 @@ contains
   !> @param[in] ilevel : The refinement level to update
   !>
   subroutine gpu_godunov(sim, ilevel)
+#ifdef HYDRO_COLUMNS
+    use hydro_device, only: hydro_column_kernel, column_smem_t, column_length, column_threads
+#endif
     use nvtx
     use mdl_module, only: mdl_abort
 #ifdef PAPER
@@ -1019,7 +1026,7 @@ contains
 #endif
     real(dp) :: dt, dx, smax_cap, gamma, smallr, smallc2, switch_llf_dmin, switch_llf_pmin, etamag
     integer :: slope, riemann, slope_mag, riemann2d
-    logical :: induction, overlap, direct
+    logical :: induction, overlap, direct, columns
 #ifdef MHD
     integer :: istat
     integer(kind=4) :: shmem_bytes
@@ -1034,6 +1041,9 @@ contains
 #ifndef PAPER
     integer :: istat
     integer(kind=4) :: shmem_bytes
+#ifdef HYDRO_COLUMNS
+    type(column_smem_t) :: column_probe
+#endif
     type(hydro_smem_t) :: smem_probe
 #endif
 #endif
@@ -1068,6 +1078,10 @@ contains
     if (num_subgrids == 0) return
     overlap = godunov_overlap(sim)
     direct = direct_hydro(sim)
+    columns = .false.
+#ifdef HYDRO_COLUMNS
+    columns = use_columns(sim)
+#endif
 
     call nvtxStartRange("GPU Godunov", color=0)!green
 #ifdef PAPER
@@ -1096,13 +1110,20 @@ contains
 #else
     shmem_bytes = storage_size(smem_probe) / 8
 #ifdef HYDRO_PAIR
+#ifdef HYDRO_COLUMNS
+    if (columns) then
+       shmem_bytes = storage_size(column_probe) / 8
+       istat = cudaFuncSetAttribute(hydro_column_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_bytes)
+    else if (slope == 3) then
+#else
     if (slope == 3) then
+#endif
        istat = cudaFuncSetAttribute(hydro_integrator_pair_kernel, &
             & cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_bytes)
     else
 #endif
-    istat = cudaFuncSetAttribute(hydro_integrator_kernel, &
-         & cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_bytes)
+       istat = cudaFuncSetAttribute(hydro_integrator_kernel, &
+            & cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_bytes)
 #ifdef HYDRO_PAIR
     endif
 #endif
@@ -1113,18 +1134,34 @@ contains
     endif
 #endif
     ! The integrator is launched here, not from a contained procedure: there NVHPC 24.3 gives NaN in every cell.
-    if (overlap) then
-       call follow(godunov_stream, default_stream, godunov_ready)
+    if (overlap .or. columns) then
+       stream = default_stream
+       if (overlap) then
+          call follow(godunov_stream, default_stream, godunov_ready)
+          stream = godunov_stream
+       endif
        do pass = 1, 2
+          if (pass == 2) then
+             if (overlap) call gpu_update_copies(sim, ilevel)
+             stream = default_stream
+          endif
+#ifdef HYDRO_COLUMNS
+          if (columns) then
+             n = ncolumns(2-pass)
+             if (n == 0) cycle
+             first = 1 + (column_length+1)*merge(0,num_subgrids-n,pass==1)
+             call hydro_column_kernel<<<n,column_threads,shmem_bytes,stream>>>(godunov_list(first), nbor, &
+                  & uold, unew, f, constant_gravity, gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope)
+             call GPU_Error_Check(__FILE__, __LINE__)
+             cycle
+          endif
+#endif
           if (pass == 1) then
              first = 1
              n = godunov_ninterior
-             stream = godunov_stream
           else
-             call gpu_update_copies(sim, ilevel)
              first = godunov_ninterior + 1
              n = num_subgrids - godunov_ninterior
-             stream = default_stream
           endif
           if (n == 0) cycle
 #ifdef HYDRO_PAIR
@@ -1150,7 +1187,7 @@ contains
 #endif
           call GPU_Error_Check(__FILE__, __LINE__)
        end do
-       call follow(default_stream, godunov_stream, godunov_done)
+       if (overlap) call follow(default_stream, godunov_stream, godunov_done)
     else
 #ifdef HYDRO_PAIR
        if (slope == 3) then
@@ -1383,6 +1420,17 @@ contains
 
   end subroutine gpu_godunov
 
+#ifdef HYDRO_COLUMNS
+  logical function use_columns(sim)
+    use ramses_commons, only: ramses_t
+    use hydro_parameters, only: solver_hllc
+    type(ramses_t), intent(in) :: sim
+
+    use_columns = direct_hydro(sim) .and. all(sim%r%periodic) .and. &
+         & sim%r%slope_type >= 0 .and. sim%r%slope_type <= 2 .and. sim%r%riemann == solver_hllc
+  end function use_columns
+#endif
+
   subroutine init_godunov_stream(sim)
     use mdl_module, only: mdl_abort
     use ramses_commons, only: ramses_t
@@ -1403,6 +1451,9 @@ contains
   !> @brief
   !> On several ranks, list the interior subgrids of a level first, then its frontier subgrids.
   subroutine godunov_split(sim, head_idx, num_subgrids)
+#ifdef HYDRO_COLUMNS
+    use hydro_device, only: list_columns, column_length
+#endif
     use refine_device, only: init_prefix_sum_interior, compute_interior_list
     use cub_inclusive_scan_mod
     use iso_c_binding, only: c_loc
@@ -1411,18 +1462,37 @@ contains
     integer(kind=4), intent(in) :: head_idx, num_subgrids
     integer(kind=4) :: head, n
     integer :: num_threads, num_blocks
+#ifdef HYDRO_COLUMNS
+    integer, device :: counts(0:1)
+    ncolumns = 0
+#endif
 
     if (allocated(godunov_list)) deallocate(godunov_list)
-    call init_godunov_stream(sim)
-    allocate(godunov_list(1:max(num_subgrids,1)))
     godunov_ninterior = 0
     if (num_subgrids == 0) return
     head = head_idx
     n = num_subgrids
     num_threads = 128
     num_blocks = (n + num_threads - 1) / num_threads
-    call init_prefix_sum_interior<<<num_blocks, num_threads>>>(nbor, prefix_sum, head, n)
-    call GPU_Error_Check(__FILE__, __LINE__)
+    if (godunov_overlap(sim)) then
+       call init_godunov_stream(sim)
+       call init_prefix_sum_interior<<<num_blocks, num_threads>>>(nbor, prefix_sum, head, n)
+       call GPU_Error_Check(__FILE__, __LINE__)
+    else
+       prefix_sum(head:head+n-1) = 1
+    endif
+#ifdef HYDRO_COLUMNS
+    if (use_columns(sim)) then
+       ! Each entry holds a count and the subgrid indices in increasing z.
+       allocate(godunov_list((column_length+1)*n))
+       counts = 0
+       call list_columns<<<num_blocks, num_threads>>>(grid, nbor, prefix_sum, head, n, godunov_list, counts)
+       call GPU_Error_Check(__FILE__, __LINE__)
+       ncolumns = counts
+       return
+    endif
+#endif
+    allocate(godunov_list(n))
 #if defined(CUB_SCAN_REFINE)
     call cub_inclusive_sum(c_loc(prefix_sum), head, n)
 #else
@@ -1444,6 +1514,9 @@ contains
     use hydro_device, only: gpu_launch_target
 #ifndef PAPER
     use hydro_device, only: hydro_integrator_kernel, hydro_threads, hydro_minb
+#ifdef HYDRO_COLUMNS
+    use hydro_device, only: hydro_column_kernel, column_threads, column_minb
+#endif
 #ifdef HYDRO_PAIR
     use hydro_device, only: hydro_integrator_pair_kernel, hydro_pair_threads, hydro_pair_minb
 #endif
@@ -1480,6 +1553,13 @@ contains
 #ifndef PAPER
     if (.not. sim%r%static_gas) then
        fused = .true.
+#ifdef HYDRO_COLUMNS
+       if (use_columns(sim)) then
+          istat = cudaFuncGetAttributes(attr, hydro_column_kernel)
+          call print_kernel('hydro_column_kernel', column_threads, column_minb)
+          fused = .false.
+       endif
+#endif
 #ifdef HYDRO_PAIR
        if (sim%r%slope_type == 3) then
           istat = cudaFuncGetAttributes(attr, hydro_integrator_pair_kernel)
@@ -4242,8 +4322,12 @@ contains
              call gpu_uct_setup(sim, ilevel, first, twotondim*3*uct_product_fields)
           endif
 #endif
-          if (godunov_overlap(sim)) call godunov_split(sim, head_idx, num_subgrids)
        endif
+#ifdef HYDRO_COLUMNS
+       if (godunov_overlap(sim) .or. use_columns(sim)) call godunov_split(sim, head_idx, num_subgrids)
+#else
+       if (godunov_overlap(sim)) call godunov_split(sim, head_idx, num_subgrids)
+#endif
        if (ilevel > sim%r%levelmin .and. n > 0) then
           call fill_interpolated_octs<<<(n + num_threads - 1) / num_threads, num_threads>>>(grid, flag1, &
                & uold, bold, f, phi, phi_old, father, hash_key, hash_val, sim%m%hash_size, ckey_max, key_off, &
