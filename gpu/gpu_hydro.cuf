@@ -3956,6 +3956,8 @@ contains
   attributes(device) subroutine conservative_update(unew, bnew, nbor, fluxes_x, fluxes_y, fluxes_z, &
 #ifdef MHD
        & emfx, emfy, emfz, &
+#else
+       & uold, direct, &
 #endif
        & thread_idx, dtdx)
     real(kind=dp), device :: unew(1:twotondim,1:nvar,*)
@@ -3968,6 +3970,9 @@ contains
     type(subgrid_2x3x3edge_primitive), intent(in) :: emfx
     type(subgrid_3x2x3edge_primitive), intent(in) :: emfy
     type(subgrid_3x3x2edge_primitive), intent(in) :: emfz
+#else
+    real(kind=dp), device :: uold(1:twotondim,1:nvar,*)
+    logical, value :: direct
 #endif
     integer, value :: thread_idx
     real(kind=dp), value :: dtdx
@@ -4039,11 +4044,22 @@ contains
        update_term%energy     = (fluxes_z%pressure  (i, j, k) - fluxes_z%pressure  (i, j, k+1)) * dtdx + update_term%energy
 
        ! Conservative update. Note that in this code dt/dx = dt/dy = dt/dz in all cases
-       unew(cell_idx, 1, oct_idx) = unew(cell_idx, 1, oct_idx) + update_term%density
-       unew(cell_idx, 2, oct_idx) = unew(cell_idx, 2, oct_idx) + update_term%momentum_x
-       unew(cell_idx, 3, oct_idx) = unew(cell_idx, 3, oct_idx) + update_term%momentum_y
-       unew(cell_idx, 4, oct_idx) = unew(cell_idx, 4, oct_idx) + update_term%momentum_z
-       unew(cell_idx, 5, oct_idx) = unew(cell_idx, 5, oct_idx) + update_term%energy
+#ifndef MHD
+       ! direct_hydro requires exactly five gas variables and a single level.
+       if (direct) then
+          unew(cell_idx, 1:5, oct_idx) = uold(cell_idx, 1:5, oct_idx) + &
+               & [update_term%density, update_term%momentum_x, update_term%momentum_y, &
+               &  update_term%momentum_z, update_term%energy]
+       else
+#endif
+          unew(cell_idx, 1, oct_idx) = unew(cell_idx, 1, oct_idx) + update_term%density
+          unew(cell_idx, 2, oct_idx) = unew(cell_idx, 2, oct_idx) + update_term%momentum_x
+          unew(cell_idx, 3, oct_idx) = unew(cell_idx, 3, oct_idx) + update_term%momentum_y
+          unew(cell_idx, 4, oct_idx) = unew(cell_idx, 4, oct_idx) + update_term%momentum_z
+          unew(cell_idx, 5, oct_idx) = unew(cell_idx, 5, oct_idx) + update_term%energy
+#ifndef MHD
+       endif
+#endif
 
 #if NENER>0
        do irad = 1, nener
@@ -8935,13 +8951,17 @@ contains
 #ifdef HYDRO_PAIR
   attributes(device) subroutine hydro_integrator(grid, uold, unew, bold, bnew, &
        & f, father, nbor, &
-       & head_idx, num_subgrids, list, listed, ngridmax, ilevel, levelmin, levelmax, &
+       & head_idx, num_subgrids, list, listed, direct, ngridmax, ilevel, levelmin, levelmax, &
        & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, slope_mag, riemann, riemann2d, &
        & switch_llf_dmin, switch_llf_pmin, induction, etamag, constant_gravity, smem, pair)
 #else
   attributes(global) HYDRO_LB subroutine hydro_integrator_kernel(grid, uold, unew, bold, bnew, &
        & f, father, nbor, &
-       & head_idx, num_subgrids, list, listed, ngridmax, ilevel, levelmin, levelmax, &
+       & head_idx, num_subgrids, list, listed, &
+#ifndef MHD
+       & direct, &
+#endif
+       & ngridmax, ilevel, levelmin, levelmax, &
        & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, slope_mag, riemann, riemann2d, &
        & switch_llf_dmin, switch_llf_pmin, induction, etamag, constant_gravity)
 #endif
@@ -8958,6 +8978,9 @@ contains
     integer(kind=4), intent(in), value :: num_subgrids
     integer(kind=4), device :: list(*)
     logical, intent(in), value :: listed
+#ifndef MHD
+    logical, intent(in), value :: direct
+#endif
     integer, intent(in), value :: ngridmax
     integer, intent(in), value :: ilevel, levelmin, levelmax
     real(kind=dp), intent(in), value :: gamma, smallr, smallc2
@@ -9111,6 +9134,8 @@ contains
     call conservative_update(unew, bnew, snbor, left_interfaces_x, left_interfaces_y, left_interfaces_z, &
 #ifdef MHD
          & emfx, emfy, emfz, &
+#else
+         & uold, direct, &
 #endif
          & thread_idx, dtdx)
 
@@ -9133,7 +9158,7 @@ contains
   ! slope_type 0-2. Two kernels keep the pair tracing of slope_type=3 out of this kernel's register allocation.
   attributes(global) HYDRO_LB subroutine hydro_integrator_kernel(grid, uold, unew, bold, bnew, &
        & f, father, nbor, &
-       & head_idx, num_subgrids, list, listed, ngridmax, ilevel, levelmin, levelmax, &
+       & head_idx, num_subgrids, list, listed, direct, ngridmax, ilevel, levelmin, levelmax, &
        & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, slope_mag, riemann, riemann2d, &
        & switch_llf_dmin, switch_llf_pmin, induction, etamag, constant_gravity)
     type(oct), device :: grid(*)
@@ -9148,7 +9173,7 @@ contains
     integer(kind=4), intent(in), value :: head_idx
     integer(kind=4), intent(in), value :: num_subgrids
     integer(kind=4), device :: list(*)
-    logical, intent(in), value :: listed
+    logical, intent(in), value :: listed, direct
     integer, intent(in), value :: ngridmax
     integer, intent(in), value :: ilevel, levelmin, levelmax
     real(kind=dp), intent(in), value :: gamma, smallr, smallc2
@@ -9167,14 +9192,14 @@ contains
 
     call hydro_integrator(grid, uold, unew, bold, bnew, &
          & f, father, nbor, &
-         & head_idx, num_subgrids, list, listed, ngridmax, ilevel, levelmin, levelmax, &
+         & head_idx, num_subgrids, list, listed, direct, ngridmax, ilevel, levelmin, levelmax, &
          & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, slope_mag, riemann, riemann2d, &
          & switch_llf_dmin, switch_llf_pmin, induction, etamag, constant_gravity, smem, .false.)
   end subroutine hydro_integrator_kernel
 
   attributes(global) HYDRO_PAIR_LB subroutine hydro_integrator_pair_kernel(grid, uold, unew, bold, bnew, &
        & f, father, nbor, &
-       & head_idx, num_subgrids, list, listed, ngridmax, ilevel, levelmin, levelmax, &
+       & head_idx, num_subgrids, list, listed, direct, ngridmax, ilevel, levelmin, levelmax, &
        & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, slope_mag, riemann, riemann2d, &
        & switch_llf_dmin, switch_llf_pmin, induction, etamag, constant_gravity)
     type(oct), device :: grid(*)
@@ -9189,7 +9214,7 @@ contains
     integer(kind=4), intent(in), value :: head_idx
     integer(kind=4), intent(in), value :: num_subgrids
     integer(kind=4), device :: list(*)
-    logical, intent(in), value :: listed
+    logical, intent(in), value :: listed, direct
     integer, intent(in), value :: ngridmax
     integer, intent(in), value :: ilevel, levelmin, levelmax
     real(kind=dp), intent(in), value :: gamma, smallr, smallc2
@@ -9208,7 +9233,7 @@ contains
 
     call hydro_integrator(grid, uold, unew, bold, bnew, &
          & f, father, nbor, &
-         & head_idx, num_subgrids, list, listed, ngridmax, ilevel, levelmin, levelmax, &
+         & head_idx, num_subgrids, list, listed, direct, ngridmax, ilevel, levelmin, levelmax, &
          & gamma, gamma_rad, smallr, smallc2, dt, dx, smax_cap, slope, slope_mag, riemann, riemann2d, &
          & switch_llf_dmin, switch_llf_pmin, induction, etamag, constant_gravity, smem, .true.)
   end subroutine hydro_integrator_pair_kernel
