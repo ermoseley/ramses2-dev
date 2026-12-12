@@ -723,6 +723,7 @@ contains
     Byc_zp = 0.5_dp*(bf%by(i,j,k+1) + bf%by(i,j+1,k+1))
 #endif
 
+    ! With HYDRO_PAIR, gpu_godunov sends slope_type=3 to the paired limiter in trace_3d.
 #ifndef HYDRO_PAIR
     if (slope == 3) then
        ! Unsplit limiter on the 3x3x3 stencil
@@ -2477,9 +2478,9 @@ contains
 
 #ifdef HYDRO_PAIR
     if (pair .or. nsubgrid == 4) then
-       ! Each thread traces the cells (i,j,k) and (i,j,k+1) from the same four planes
-       ! k-1..k+2. The same cells as the loop below, each once: the columns k = 1..work_size over
-       ! the interior (i,j), then the x and the y face layers in pairs k = 2..work_size-1.
+       ! On 8-cell tiles the axial slopes also reuse the four planes k-1..k+2.
+       ! Smaller tiles keep the single-cell loop for these slopes. Trace the
+       ! interior columns including their z ghosts, then the four side faces.
        ncolumn = ncell**2*(ncell/2+1)
        do work_idx = thread_idx, ncolumn + 2*ncell**2 - 1, blockDim%x
           if (work_idx < ncolumn) then
@@ -3407,7 +3408,7 @@ contains
     real(kind=dp) :: el, er, ekinl, ekinr, etotl, etotr
     real(kind=dp) :: c2l, c2r, cmax, speed_l, speed_r
     real(kind=dp) :: rcl, rcr, ustar, pstar
-    real(kind=dp) :: rstarl, rstarr, etotstarl, etotstarr
+    real(kind=dp) :: speed
     real(kind=dp) :: ro, uo, vo, wo, po, etoto
     real(kind=dp) :: inv_rc, inv_star
     real(kind=dp) :: ptotl, ptotr
@@ -3479,8 +3480,10 @@ contains
     ustar = (rcr * ur + rcl * ul + (ptotl - ptotr)) * inv_rc
     pstar = (rcr * ptotl + rcl * ptotr + rcl * rcr * (ul - ur)) * inv_rc
 
-    ! Sample the solution at x/t=0 (po is the total pressure)
-    if (speed_l > 0.0_dp) then
+    ! Select the side of the contact seen at x/t=0. The two star
+    ! states have the same jump relations. po is the total pressure.
+    if (speed_l > 0.0_dp .or. ustar > 0.0_dp) then
+       speed = speed_l
        ro = rl
        uo = ul
        vo = vl
@@ -3490,33 +3493,8 @@ contains
 #if NENER>0
        erado = eradl
 #endif
-    else if (ustar > 0.0_dp) then
-       inv_star = 1.0_dp / (speed_l - ustar)
-       rstarl = rl * (speed_l - ul) * inv_star
-       etotstarl = ((speed_l - ul) * etotl - ptotl * ul + pstar * ustar) * inv_star
-       ro = rstarl
-       uo = ustar
-       vo = vl
-       wo = wl
-       po = pstar
-       etoto = etotstarl
-#if NENER>0
-       erado = eradl * (speed_l - ul) * inv_star
-#endif
-    else if (speed_r > 0.0_dp) then
-       inv_star = 1.0_dp / (speed_r - ustar)
-       rstarr = rr * (speed_r - ur) * inv_star
-       etotstarr = ((speed_r - ur) * etotr - ptotr * ur + pstar * ustar) * inv_star
-       ro = rstarr
-       uo = ustar
-       vo = vr
-       wo = wr
-       po = pstar
-       etoto = etotstarr
-#if NENER>0
-       erado = eradr * (speed_r - ur) * inv_star
-#endif
     else
+       speed = speed_r
        ro = rr
        uo = ur
        vo = vr
@@ -3526,6 +3504,16 @@ contains
 #if NENER>0
        erado = eradr
 #endif
+    endif
+    if (speed_l <= 0.0_dp .and. (ustar > 0.0_dp .or. speed_r > 0.0_dp)) then
+       inv_star = 1.0_dp / (speed - ustar)
+       ro = ro * (speed - uo) * inv_star
+       etoto = ((speed - uo) * etoto - po * uo + pstar * ustar) * inv_star
+#if NENER>0
+       erado = erado * (speed - uo) * inv_star
+#endif
+       uo = ustar
+       po = pstar
     endif
 
     ! Compute the Godunov flux
