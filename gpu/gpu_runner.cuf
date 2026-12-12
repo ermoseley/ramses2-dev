@@ -421,7 +421,7 @@ contains
 
     ! Step 1: per-cell work + fused block reduce; write A
     call cmpdt_kernel_2<<<num_blocks, num_threads>>>(grid, uold, bold, f, &
-        & constant_gravity, head_idx, num_octs, &
+        & constant_gravity, head_idx, num_octs, ilevel < sim%r%nlevelmax, &
         & A_mass, A_ekin, A_eint, A_emag, A_dt, &
         & dx, gamma, gamma_rad, smallr, smallc2, courant_factor, sim%r%induction &
 #ifdef TURB

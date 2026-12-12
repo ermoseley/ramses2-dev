@@ -7643,7 +7643,7 @@ contains
   !> grid(oct_idx)%refined(cell_idx) = .true.).
   attributes(device) subroutine cmpdt_cell( &
        grid, uold, bold, f, constant_gravity, &
-       oct_idx, cell_idx, in_range, &
+       oct_idx, cell_idx, in_range, check_refined, &
        dx, gamma, gamma_rad, smallr, smallc2, courant_factor, induction, &
        mass_loc, ekin_loc, eint_loc, emag_loc, dt_loc &
 #ifdef TURB
@@ -7657,7 +7657,7 @@ contains
     real(kind=dp), device :: f(1:twotondim,1:ndim,*)
     real(kind=dp), device :: constant_gravity(3)
     integer,       intent(in)  :: oct_idx, cell_idx
-    logical,       intent(in)  :: in_range
+    logical,       intent(in)  :: in_range, check_refined
     real(kind=dp), intent(in)  :: dx, gamma, smallr, smallc2, courant_factor
     real(kind=dp), device :: gamma_rad(1:nener+1)
     logical,       intent(in)  :: induction
@@ -7686,10 +7686,12 @@ contains
        return
     end if
 
-    if (grid(oct_idx)%refined(cell_idx)) then
-       dt_loc   = huge(0_dp)
-       mass_loc = 0_dp; ekin_loc = 0_dp; eint_loc = 0_dp; emag_loc = 0_dp
-       return
+    if (check_refined) then
+       if (grid(oct_idx)%refined(cell_idx)) then
+          dt_loc   = huge(0_dp)
+          mass_loc = 0_dp; ekin_loc = 0_dp; eint_loc = 0_dp; emag_loc = 0_dp
+          return
+       end if
     end if
 
     ! Load the cell
@@ -7921,7 +7923,7 @@ contains
     oct_idx   = head_idx + local_oct
 
     call cmpdt_cell(grid, uold, bold, f, constant_gravity, &
-         oct_idx, cell_idx, local_oct < num_octs, &
+         oct_idx, cell_idx, local_oct < num_octs, .true., &
          dx, gamma, gamma_rad, smallr, smallc2, courant_factor, induction, &
          m, ek, ei, em, dtl &
 #ifdef TURB
@@ -7964,7 +7966,7 @@ contains
   !> cmpdt_reduce_kernel. Uses the fused block_reduce_sum4_min1 to cut
   !> per-block reduction cost.
   attributes(global) subroutine cmpdt_kernel_2(grid, uold, bold, f, constant_gravity, &
-      & head_idx, num_octs, part_mass, part_ekin, part_eint, part_emag, part_dt, &
+      & head_idx, num_octs, check_refined, part_mass, part_ekin, part_eint, part_emag, part_dt, &
       & dx, gamma, gamma_rad, smallr, smallc2, courant_factor, induction &
 #ifdef TURB
       & , afield, d_skip, boxlen, turb_min_rho &
@@ -7990,7 +7992,7 @@ contains
     real(kind=dp), device :: part_dt(*)
     real(kind=dp), value :: dx, gamma, smallr, smallc2, courant_factor
     real(kind=dp), device :: gamma_rad(1:nener+1)
-    logical, value :: induction
+    logical, value :: induction, check_refined
 
     integer :: tid, bid, cell_idx, oct_idx, local_oct
     real(kind=dp) :: mass_loc, ekin_loc, eint_loc, emag_loc, dt_loc
@@ -8002,7 +8004,7 @@ contains
     oct_idx   = head_idx + local_oct
 
     call cmpdt_cell(grid, uold, bold, f, constant_gravity, &
-         oct_idx, cell_idx, local_oct < num_octs, &
+         oct_idx, cell_idx, local_oct < num_octs, check_refined, &
          dx, gamma, gamma_rad, smallr, smallc2, courant_factor, induction, &
          mass_loc, ekin_loc, eint_loc, emag_loc, dt_loc &
 #ifdef TURB
